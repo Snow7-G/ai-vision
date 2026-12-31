@@ -404,20 +404,32 @@ expose stale pre-review rows when newer feedback revisions fell outside the phys
 
 - Remove the 50,000 physical-candidate `LIMIT` from `query_record_list`. Push authoritative-version
   selection into SQL via `ROW_NUMBER() OVER (PARTITION BY uuid ORDER BY COALESCE(attempt, 0) DESC,
-  period DESC, COALESCE(REPLACE(reviewed_at, 'T', ' '), '') DESC, COALESCE(review_status, '') DESC)`
-  over all matching physical candidates.
-- Keep immutable scope/identity predicates (`org_id`, `name`, `job_uuid`, `task_uuid`,
-  `diagnoser_uuid`, `owner_id`, `exp_ver_id`, `model`, time window) and `verdict` in the pre-dedup
-  candidate `WHERE` clause. Apply `review_status` and `keyword` filters in the outer query strictly
-  after `_rn = 1` so superseded `pending` versions can never reappear once a record is reviewed.
+  period DESC, CASE WHEN reviewed_at IS NULL OR reviewed_at = '' THEN 0 ELSE 1 END DESC,
+  <dialect datetime_sort_expr(reviewed_at)> DESC, CASE WHEN review_status IN ('confirmed',
+  'falsePositive') THEN 2 WHEN review_status IN ('cannotJudge', 'skipped') THEN 1 ELSE 0 END DESC,
+  COALESCE(review_status, '') DESC)` over all matching physical candidates so reviewed states always
+  rank ahead of `pending` even when `(attempt, period)` tie with empty `reviewed_at`.
+- Normalize all promoted datetime attributes (`reviewed_at`, `diagnosed_at`, `target_created_at`) at
+  write time to canonical server-local `YYYY-MM-DD HH:MM:SS.ffffff` (while preserving detail body
+  ISO-8601 fields), and normalize legacy mixed ISO-8601 datetime strings (`Z`, fractional seconds,
+  explicit offsets, naive local times) in SQL via `ColumnDialect.datetime_sort_expr` (OceanBase/MySQL
+  `TIMESTAMP` / `CONVERT_TZ` / `SUBTIME`; flat SQLite `julianday`).
+- Keep immutable scope/identity predicates (binding `org_id` via `base_predicates(parameters=...)`,
+  `name`, `job_uuid`, `task_uuid`, `diagnoser_uuid`, `owner_id`, `exp_ver_id`, `model`, time window)
+  and `verdict` in the pre-dedup candidate `WHERE` clause. Apply `review_status` and `keyword`
+  (`LOWER(...) LIKE :keyword_pattern ESCAPE '!'`) in the outer query strictly after `_rn = 1` so
+  superseded `pending` versions can never reappear once a record is reviewed.
 - Enforce a deterministic total order in SQL: empty/NULL sort values always sort last (`NULLS LAST`)
-  in both `asc` and `desc` directions, datetime strings normalize `T` to space for consistent
-  comparison, and ties break deterministically by `attributes.uuid ASC, attributes.job_uuid ASC`.
+  in both `asc` and `desc` directions, datetime values compare by UTC instant via `datetime_sort_expr`,
+  and ties break deterministically by `attributes.uuid ASC, attributes.job_uuid ASC` (with matching
+  tie-breakers in the in-memory stub path).
 - Compute exact deduplicated `total` via `COUNT(*) OVER ()` alongside bounded `LIMIT / OFFSET`
-  paging (falling back to a lightweight `COUNT(*)` query only when `offset > 0` returns zero rows or
-  `limit == 0`), so Python receives only the requested page rows rather than the full physical scan.
-  For `category` queries that require strict Python validation of `record.body` frozen definitions,
-  scan SQL-deduplicated, SQL-sorted logical rows in bounded batches without any 50,000 row cap.
+  paging over compact scalar columns only (excluding `record.body` from the full window/order sort,
+  and hydrating `record.body` only for the bounded `<= limit` winning page UUIDs, with a lightweight
+  `COUNT(*)` fallback only when `limit == 0` or `offset > 0` returns zero rows). For `category`
+  queries that require strict Python validation of `record.body` frozen definitions, push a
+  conservative post-dedup SQL candidate filter (`record.body` category hint, task snapshots, legacy
+  diagnosers) and scan bounded batches without `COUNT(*) OVER ()` or any 50,000-row cap.
 - Retain all existing record query contracts from `diagnosis-record/query-contract@20261028-1518`:
   exact-Task implicit-window exemption, seven-day default window, frozen definitions, legacy body
   compatibility, optional legacy column retry, and Space/Job authorization boundaries.

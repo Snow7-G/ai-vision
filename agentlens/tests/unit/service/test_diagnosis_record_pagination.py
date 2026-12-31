@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections import defaultdict
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -14,8 +15,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.pool import StaticPool
 
-from agentlens.domain.enums import ReviewStatus
+from agentlens.domain.diagnosis_record import DiagnosisRecord, Execution, Metric
+from agentlens.domain.enums import ReviewStatus, TargetType, Verdict
 from agentlens.infra.antcollector import InMemoryAntcollectorClient
+from agentlens.infra.signoz.client import InMemorySignozClient
 from agentlens.infra.signoz.dialect import (
     FlatColumnDialect,
     SignozObDialect,
@@ -86,8 +89,50 @@ def _create_flat_sqlite_db() -> sqlite3.Connection:
     return conn
 
 
-def _register_mysql_json_udfs(dbapi_conn: Any, _connection_record: Any) -> None:
-    """Register MySQL/OceanBase-compatible JSON_UNQUOTE and JSON_VALUE UDFs on SQLite."""
+def _parse_json_key(path: Any) -> str | None:
+    if not isinstance(path, str):
+        return None
+    if path.startswith('$."') and path.endswith('"'):
+        return path[3:-1].replace('\\"', '"').replace("\\\\", "\\")
+    if path.startswith("$."):
+        return path[2:]
+    return None
+
+
+def _parse_offset_seconds(offset_text: str) -> int:
+    sign = 1 if offset_text[0] == "+" else -1
+    hours, minutes = offset_text[1:].split(":", 1)
+    return sign * (int(hours) * 3600 + int(minutes) * 60)
+
+
+def _register_mysql_ob_udfs(dbapi_conn: Any, _connection_record: Any) -> None:
+    """Register OceanBase/MySQL-faithful JSON and datetime UDFs on SQLite.
+
+    Critically, JSON_EXTRACT returns JSON text 'null' for JSON null (and SQL NULL for
+    missing keys), so JSON_UNQUOTE(JSON_EXTRACT(..., null)) returns 'null' just like
+    MySQL 8.0 / OceanBase while JSON_VALUE returns SQL NULL for both.
+    """
+
+    def _json_extract(doc: Any, path: Any) -> Any:
+        if doc is None or path is None:
+            return None
+        key = _parse_json_key(path)
+        if key is None:
+            return None
+        try:
+            parsed = json.loads(doc) if isinstance(doc, (str, bytes)) else doc
+        except ValueError:
+            return None
+        if not isinstance(parsed, dict) or key not in parsed:
+            return None
+        val = parsed[key]
+        if val is None:
+            return "null"
+        if isinstance(val, bool):
+            return "true" if val else "false"
+        if isinstance(val, (int, float)):
+            return str(val)
+        return json.dumps(val, ensure_ascii=False)
 
     def _json_unquote(value: Any) -> Any:
         if value is None:
@@ -106,17 +151,14 @@ def _register_mysql_json_udfs(dbapi_conn: Any, _connection_record: Any) -> None:
     def _json_value(doc: Any, path: Any) -> Any:
         if doc is None or path is None:
             return None
+        key = _parse_json_key(path)
+        if key is None:
+            return None
         try:
             parsed = json.loads(doc) if isinstance(doc, (str, bytes)) else doc
         except ValueError:
             return None
         if not isinstance(parsed, dict):
-            return None
-        if isinstance(path, str) and path.startswith('$."') and path.endswith('"'):
-            key = path[3:-1].replace('\\"', '"').replace("\\\\", "\\")
-        elif isinstance(path, str) and path.startswith("$."):
-            key = path[2:]
-        else:
             return None
         val = parsed.get(key)
         if val is None:
@@ -129,8 +171,66 @@ def _register_mysql_json_udfs(dbapi_conn: Any, _connection_record: Any) -> None:
             return val
         return None
 
+    def _timestamp(dt_text: Any, add_text: Any) -> str | None:
+        if dt_text is None or dt_text == "":
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(dt_text).strip())
+        except ValueError:
+            return None
+        if add_text and str(add_text) != "00:00:00.000000":
+            return None
+        return parsed.isoformat(sep=" ", timespec="microseconds")
+
+    def _convert_tz(dt_text: Any, from_tz: Any, to_tz: Any) -> str | None:
+        if dt_text is None or from_tz is None or to_tz is None:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(dt_text).strip())
+            delta = _parse_offset_seconds(str(to_tz)) - _parse_offset_seconds(str(from_tz))
+        except ValueError:
+            return None
+        return (parsed + timedelta(seconds=delta)).isoformat(sep=" ", timespec="microseconds")
+
+    def _now() -> str:
+        return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    def _utc_timestamp() -> str:
+        return datetime.now(UTC).replace(tzinfo=None).strftime("%Y-%m-%d %H:%M:%S")
+
+    def _timediff(left: Any, right: Any) -> str | None:
+        if left is None or right is None:
+            return None
+        diff = int(
+            (datetime.fromisoformat(str(left)) - datetime.fromisoformat(str(right))).total_seconds()
+        )
+        sign = "-" if diff < 0 else ""
+        rem = abs(diff)
+        hours, rem = divmod(rem, 3600)
+        minutes, seconds = divmod(rem, 60)
+        return f"{sign}{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+    def _subtime(dt_text: Any, diff_text: Any) -> str | None:
+        if dt_text is None or diff_text is None:
+            return None
+        text_val = str(diff_text).strip()
+        sign = -1 if text_val.startswith("-") else 1
+        if text_val[0] in "+-":
+            text_val = text_val[1:]
+        hours, minutes, seconds = text_val.split(":")
+        delta = sign * (int(hours) * 3600 + int(minutes) * 60 + float(seconds))
+        parsed = datetime.fromisoformat(str(dt_text).strip())
+        return (parsed - timedelta(seconds=delta)).isoformat(sep=" ", timespec="microseconds")
+
+    dbapi_conn.create_function("JSON_EXTRACT", 2, _json_extract)
     dbapi_conn.create_function("JSON_UNQUOTE", 1, _json_unquote)
     dbapi_conn.create_function("JSON_VALUE", 2, _json_value)
+    dbapi_conn.create_function("TIMESTAMP", 2, _timestamp)
+    dbapi_conn.create_function("CONVERT_TZ", 3, _convert_tz)
+    dbapi_conn.create_function("NOW", 0, _now)
+    dbapi_conn.create_function("UTC_TIMESTAMP", 0, _utc_timestamp)
+    dbapi_conn.create_function("TIMEDIFF", 2, _timediff)
+    dbapi_conn.create_function("SUBTIME", 2, _subtime)
 
 
 def _create_ob_sqlite_engine():
@@ -139,7 +239,7 @@ def _create_ob_sqlite_engine():
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
-    event.listen(engine, "connect", _register_mysql_json_udfs)
+    event.listen(engine, "connect", _register_mysql_ob_udfs)
     with engine.begin() as conn:
         conn.execute(
             text(
@@ -226,19 +326,7 @@ def test_generated_sql_pushes_dedup_review_filter_tiebreak_and_bounded_paging():
     ob_store.query_record_list(
         job_uuid=["j-1", "j-2"],
         review_status="pending",
-        keyword="timeout_50%",
-        limit=50,
-        offset=50_000,
-        sort_by="diagnosed_at",
-        sort_order="desc",
-        task_uuid="t-1",
-    )
-    # Offset > 0 with empty rows triggers the fallback COUNT(*) query as the last call,
-    # so capture a page query at offset=0 to inspect the full page SQL.
-    ob_store.query_record_list(
-        job_uuid=["j-1", "j-2"],
-        review_status="pending",
-        keyword="timeout_50%",
+        keyword="TimeOut_50%",
         limit=50,
         offset=0,
         sort_by="diagnosed_at",
@@ -247,6 +335,7 @@ def test_generated_sql_pushes_dedup_review_filter_tiebreak_and_bounded_paging():
     )
     sql = ob_reader.sql
     assert "LIMIT 50000" not in sql
+    assert "record.body" not in sql
     assert "ROW_NUMBER() OVER (" in sql
     assert "PARTITION BY JSON_UNQUOTE(JSON_EXTRACT(`attributes`, '$.\"uuid\"'))" in sql
     expected_attempt = (
@@ -255,9 +344,12 @@ def test_generated_sql_pushes_dedup_review_filter_tiebreak_and_bounded_paging():
     )
     assert expected_attempt in sql
     assert "`timestamp` DESC" in sql
+    assert "IN ('confirmed', 'falsePositive') THEN 2" in sql
+    assert "IN ('cannotJudge', 'skipped') THEN 1" in sql
     assert "COUNT(*) OVER () AS `_total_count`" in sql
     assert "LIMIT 50 OFFSET 0" in sql
-    assert "`org_id` = 'org-main'" in sql
+    assert "`org_id` = :org_id" in sql
+    assert "CONVERT_TZ(" in sql
     assert "JSON_VALUE(`attributes`, '$.\"diagnosed_at\"') AS `attributes.diagnosed_at`" in sql
     assert "JSON_VALUE(`attributes`, '$.\"reviewed_at\"') AS `attributes.reviewed_at`" in sql
     assert (
@@ -274,7 +366,10 @@ def test_generated_sql_pushes_dedup_review_filter_tiebreak_and_bounded_paging():
     assert "`_rn` = 1" in outer_sql
     assert "`attributes.review_status` = 'pending'" in outer_sql
     assert "LIKE :keyword_pattern ESCAPE '!'" in outer_sql
-    assert ob_reader.parameters == {"keyword_pattern": "%timeout!_50!%%"}
+    assert ob_reader.parameters == {
+        "org_id": "org-main",
+        "keyword_pattern": "%timeout!_50!%%",
+    }
 
 
 def test_complete_deduplicated_pagination_with_60000_logical_and_40000_reviews():
@@ -294,7 +389,11 @@ def test_complete_deduplicated_pagination_with_60000_logical_and_40000_reviews()
             job_uuid = jobs[idx % len(jobs)]
             # Include ties (groups of 10 share diagnosed_at) and NULL timestamps (every 1000th).
             diagnosed_at = (
-                "" if idx % 1000 == 0 else (base_time + timedelta(seconds=idx // 10)).isoformat()
+                ""
+                if idx % 1000 == 0
+                else (base_time + timedelta(seconds=idx // 10)).isoformat(
+                    sep=" ", timespec="microseconds"
+                )
             )
             target_created_at = (base_time + timedelta(seconds=idx)).isoformat(
                 sep=" ", timespec="microseconds"
@@ -332,7 +431,11 @@ def test_complete_deduplicated_pagination_with_60000_logical_and_40000_reviews()
             uuid = f"r-{idx:05d}"
             job_uuid = jobs[idx % len(jobs)]
             diagnosed_at = (
-                "" if idx % 1000 == 0 else (base_time + timedelta(seconds=idx // 10)).isoformat()
+                ""
+                if idx % 1000 == 0
+                else (base_time + timedelta(seconds=idx // 10)).isoformat(
+                    sep=" ", timespec="microseconds"
+                )
             )
             target_created_at = (base_time + timedelta(seconds=idx)).isoformat(
                 sep=" ", timespec="microseconds"
@@ -340,7 +443,9 @@ def test_complete_deduplicated_pagination_with_60000_logical_and_40000_reviews()
             review_period = (base_time + timedelta(days=1, seconds=idx)).isoformat(
                 sep=" ", timespec="microseconds"
             )
-            reviewed_at = (base_time + timedelta(days=1, seconds=idx)).isoformat()
+            reviewed_at = (base_time + timedelta(days=1, seconds=idx)).isoformat(
+                sep=" ", timespec="microseconds"
+            )
             review_rows.append(
                 (
                     "diagnosis_record",
@@ -413,8 +518,12 @@ def test_complete_deduplicated_pagination_with_60000_logical_and_40000_reviews()
             seen_status[f"r-{i:05d}"] == ReviewStatus.PENDING
             for i in range(review_count, logical_count)
         )
-        # Verify bounded reads: Python NEVER received more than page_size rows per SQL query.
+        # Verify bounded reads: Python NEVER received more than page_size rows per SQL query,
+        # and compact sort queries (_deduped) never materialized record.body.
         assert all(row_count <= page_size for _, _, row_count in reader.queries)
+        dedup_queries = [sql for sql, _, _ in reader.queries if "AS `_deduped`" in sql]
+        assert dedup_queries
+        assert all("record.body" not in sql for sql in dedup_queries)
 
         # Also verify HTTP-sized 200-row pages crossing the old 50,000 boundary and beyond end.
         for boundary_offset, expected_count in (
@@ -423,6 +532,7 @@ def test_complete_deduplicated_pagination_with_60000_logical_and_40000_reviews()
             (59_900, 100),
             (60_000, 0),
         ):
+            before_count = len(reader.queries)
             page_items, page_total = store.query_record_list(
                 job_uuid=list(jobs),
                 task_uuid="t-1",
@@ -436,6 +546,14 @@ def test_complete_deduplicated_pagination_with_60000_logical_and_40000_reviews()
             assert [it.uuid for it in page_items] == seen_uuids[
                 boundary_offset : boundary_offset + expected_count
             ]
+            # For non-empty HTTP pages (<= 200 rows), exactly 1 compact sort query + 1 bounded
+            # body-hydration query (never more than 200 rows returned to Python).
+            if expected_count > 0:
+                new_queries = reader.queries[before_count:]
+                assert len(new_queries) == 2
+                assert "record.body" not in new_queries[0][0]
+                assert "AS `_page_bodies`" in new_queries[1][0]
+                assert new_queries[1][2] == expected_count
 
         # Authoritative version selection before review_status filter across all 100,000 rows.
         pending_items, pending_total = store.query_record_list(
@@ -481,10 +599,384 @@ def test_complete_deduplicated_pagination_with_60000_logical_and_40000_reviews()
         assert "COUNT(*) AS `_total_count`" in last_sql
 
 
+def test_review_status_tie_breaker_ranks_reviewed_states_above_pending_in_real_sql():
+    """Major #1 regression: equal (attempt, period) & empty reviewed_at must NOT pick pending."""
+    engine = _create_ob_sqlite_engine()
+    try:
+        store = DiagnosisRecordStore(
+            SignozObClient("", engine=engine),
+            InMemoryAntcollectorClient(),
+            table="signoz_traces",
+            dialect=SignozObDialect(org_id="org-main"),
+        )
+        tied_ts = period_to_unix_nano("2026-07-19 10:00:00")
+
+        def add(uuid: str, status: str) -> None:
+            attrs = {
+                "space_id": "space-1",
+                "uuid": uuid,
+                "task_uuid": "t-1",
+                "job_uuid": "j-1",
+                "diagnoser_uuid": "dg-1",
+                "diagnoser_version": "v1",
+                "target_type": "trace",
+                "target_id": f"trace-{uuid}",
+                "owner_id": "",
+                "exp_ver_id": "",
+                "model": "",
+                "verdict": "bad",
+                "review_status": status,
+                "summary": f"status-{status}",
+                "attempt": 1,
+                "reviewed_at": "",
+                "diagnosed_at": "2026-07-19 10:00:00.000000",
+                "target_created_at": "2026-07-19 09:00:00.000000",
+                "record.body": _body_json(uuid=uuid, job_uuid="j-1", target_id=f"trace-{uuid}"),
+            }
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO signoz_traces
+                            (org_id, space_id, span_name, `timestamp`, attributes)
+                        VALUES ('org-main', 'space-1', 'diagnosis_record', :ts, :attrs)
+                        """
+                    ),
+                    {"ts": tied_ts, "attrs": json.dumps(attrs)},
+                )
+
+        # Insert pending AFTER reviewed too so row insertion order cannot accidentally help.
+        add("R-CONFIRMED", "confirmed")
+        add("R-CONFIRMED", "pending")
+        add("R-FP", "falsePositive")
+        add("R-FP", "pending")
+        add("R-CJ", "cannotJudge")
+        add("R-CJ", "pending")
+        add("R-SKIP", "skipped")
+        add("R-SKIP", "pending")
+        add("R-UPGRADE", "cannotJudge")
+        add("R-UPGRADE", "confirmed")
+
+        all_items, total = store.query_record_list(
+            job_uuid="j-1", task_uuid="t-1", sort_by="uuid", sort_order="asc"
+        )
+        assert total == 5
+        assert {it.uuid: it.review_status for it in all_items} == {
+            "R-CONFIRMED": ReviewStatus.CONFIRMED,
+            "R-FP": ReviewStatus.FALSE_POSITIVE,
+            "R-CJ": ReviewStatus.CANNOT_JUDGE,
+            "R-SKIP": ReviewStatus.SKIPPED,
+            "R-UPGRADE": ReviewStatus.CONFIRMED,
+        }
+
+        pending_items, pending_total = store.query_record_list(
+            job_uuid="j-1", task_uuid="t-1", review_status="pending"
+        )
+        assert pending_total == 0
+        assert pending_items == []
+    finally:
+        engine.dispose()
+
+
+def test_datetime_sorting_handles_utc_z_fractional_seconds_and_mixed_offsets_in_both_dialects():
+    """Major #2 regression: Z vs .500000Z, naive vs .000000, and +08:00 vs +00:00 vs -04:00."""
+    cases = [
+        # (uuid, diagnosed_at)
+        ("r-plus08", "2026-08-13T10:00:00+08:00"),  # 02:00:00 UTC
+        ("r-plus00", "2026-08-13T03:00:00+00:00"),  # 03:00:00 UTC
+        ("r-z-whole", "2026-08-13T10:00:00Z"),  # 10:00:00.000000 UTC
+        ("r-z-frac", "2026-08-13T10:00:00.500000Z"),  # 10:00:00.500000 UTC
+        ("r-minus04", "2026-08-13T10:00:00-04:00"),  # 14:00:00 UTC
+    ]
+    expected_asc = ["r-plus08", "r-plus00", "r-z-whole", "r-z-frac", "r-minus04"]
+    expected_desc = list(reversed(expected_asc))
+
+    # 1. FlatColumnDialect on real SQLite
+    with closing(_create_flat_sqlite_db()) as conn:
+        placeholders = ", ".join("?" for _ in _FLAT_COLUMNS)
+        insert_sql = f"INSERT INTO agentlens_trace VALUES ({placeholders})"
+        for idx, (uuid, diagnosed_at) in enumerate(cases):
+            conn.execute(
+                insert_sql,
+                (
+                    "diagnosis_record",
+                    f"2026-08-13 10:00:0{idx}.000000",
+                    uuid,
+                    "t-1",
+                    "j-1",
+                    "dg-1",
+                    "v1",
+                    "trace",
+                    f"trace-{uuid}",
+                    "",
+                    "",
+                    "",
+                    "bad",
+                    "pending",
+                    "s",
+                    "",
+                    diagnosed_at,
+                    "2026-08-13 09:00:00.000000",
+                    1,
+                    "{}",
+                ),
+            )
+        # Also test exact tie between "2026-08-13T10:00:00" and "2026-08-13 10:00:00.000000".
+        for uuid, dt_str in (
+            ("r-tie-b", "2026-08-13T10:00:00"),
+            ("r-tie-a", "2026-08-13 10:00:00.000000"),
+        ):
+            conn.execute(
+                insert_sql,
+                (
+                    "diagnosis_record",
+                    "2026-08-13 10:00:00.000000",
+                    uuid,
+                    "t-tie",
+                    "j-1",
+                    "dg-1",
+                    "v1",
+                    "trace",
+                    f"trace-{uuid}",
+                    "",
+                    "",
+                    "",
+                    "bad",
+                    "pending",
+                    "s",
+                    "",
+                    dt_str,
+                    "2026-08-13 09:00:00.000000",
+                    1,
+                    "{}",
+                ),
+            )
+        conn.commit()
+        flat_store = DiagnosisRecordStore(
+            _RecordingSqliteReader(conn),
+            InMemoryAntcollectorClient(),
+            table="agentlens_trace",
+            dialect=FlatColumnDialect(),
+        )
+        asc_items, _ = flat_store.query_record_list(
+            job_uuid="j-1", task_uuid="t-1", sort_by="diagnosed_at", sort_order="asc"
+        )
+        desc_items, _ = flat_store.query_record_list(
+            job_uuid="j-1", task_uuid="t-1", sort_by="diagnosed_at", sort_order="desc"
+        )
+        assert [it.uuid for it in asc_items] == expected_asc
+        assert [it.uuid for it in desc_items] == expected_desc
+
+        for order in ("asc", "desc"):
+            tie_items, tie_total = flat_store.query_record_list(
+                job_uuid="j-1", task_uuid="t-tie", sort_by="diagnosed_at", sort_order=order
+            )
+            assert tie_total == 2
+            assert [it.uuid for it in tie_items] == ["r-tie-a", "r-tie-b"]
+
+    # 2. SignozObDialect + SignozObClient on real SQLite with MySQL/OB UDFs
+    engine = _create_ob_sqlite_engine()
+    try:
+        ob_store = DiagnosisRecordStore(
+            SignozObClient("", engine=engine),
+            InMemoryAntcollectorClient(),
+            table="signoz_traces",
+            dialect=SignozObDialect(org_id="org-main"),
+        )
+        for idx, (uuid, diagnosed_at) in enumerate(cases):
+            attrs = {
+                "space_id": "space-1",
+                "uuid": uuid,
+                "task_uuid": "t-1",
+                "job_uuid": "j-1",
+                "diagnoser_uuid": "dg-1",
+                "diagnoser_version": "v1",
+                "target_type": "trace",
+                "target_id": f"trace-{uuid}",
+                "owner_id": "",
+                "exp_ver_id": "",
+                "model": "",
+                "verdict": "bad",
+                "review_status": "pending",
+                "summary": "s",
+                "attempt": 1,
+                "reviewed_at": "",
+                "diagnosed_at": diagnosed_at,
+                "target_created_at": "2026-08-13 09:00:00.000000",
+                "record.body": _body_json(uuid=uuid, job_uuid="j-1", target_id=f"trace-{uuid}"),
+            }
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO signoz_traces
+                            (org_id, space_id, span_name, `timestamp`, attributes)
+                        VALUES ('org-main', 'space-1', 'diagnosis_record', :ts, :attrs)
+                        """
+                    ),
+                    {
+                        "ts": period_to_unix_nano(f"2026-08-13 10:00:0{idx}"),
+                        "attrs": json.dumps(attrs),
+                    },
+                )
+        for uuid, dt_str in (
+            ("r-tie-b", "2026-08-13T10:00:00"),
+            ("r-tie-a", "2026-08-13 10:00:00.000000"),
+        ):
+            attrs = {
+                "space_id": "space-1",
+                "uuid": uuid,
+                "task_uuid": "t-tie",
+                "job_uuid": "j-1",
+                "diagnoser_uuid": "dg-1",
+                "diagnoser_version": "v1",
+                "target_type": "trace",
+                "target_id": f"trace-{uuid}",
+                "owner_id": "",
+                "exp_ver_id": "",
+                "model": "",
+                "verdict": "bad",
+                "review_status": "pending",
+                "summary": "s",
+                "attempt": 1,
+                "reviewed_at": "",
+                "diagnosed_at": dt_str,
+                "target_created_at": "2026-08-13 09:00:00.000000",
+                "record.body": _body_json(
+                    uuid=uuid, job_uuid="j-1", task_uuid="t-tie", target_id=f"trace-{uuid}"
+                ),
+            }
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        """
+                        INSERT INTO signoz_traces
+                            (org_id, space_id, span_name, `timestamp`, attributes)
+                        VALUES ('org-main', 'space-1', 'diagnosis_record', :ts, :attrs)
+                        """
+                    ),
+                    {
+                        "ts": period_to_unix_nano("2026-08-13 10:00:00"),
+                        "attrs": json.dumps(attrs),
+                    },
+                )
+
+        asc_items, _ = ob_store.query_record_list(
+            job_uuid="j-1", task_uuid="t-1", sort_by="diagnosed_at", sort_order="asc"
+        )
+        desc_items, _ = ob_store.query_record_list(
+            job_uuid="j-1", task_uuid="t-1", sort_by="diagnosed_at", sort_order="desc"
+        )
+        assert [it.uuid for it in asc_items] == expected_asc
+        assert [it.uuid for it in desc_items] == expected_desc
+
+        for order in ("asc", "desc"):
+            tie_items, tie_total = ob_store.query_record_list(
+                job_uuid="j-1", task_uuid="t-tie", sort_by="diagnosed_at", sort_order=order
+            )
+            assert tie_total == 2
+            assert [it.uuid for it in tie_items] == ["r-tie-a", "r-tie-b"]
+    finally:
+        engine.dispose()
+
+
+def test_write_record_promotes_canonical_local_timestamps_for_all_datetime_fields():
+    """Major #2.1 regression: reviewed_at, diagnosed_at, and target_created_at share one format."""
+    shared: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    store = DiagnosisRecordStore(
+        InMemorySignozClient(shared),
+        InMemoryAntcollectorClient(shared),
+        table="agentlens_trace",
+    )
+    aware = datetime(2026, 8, 13, 10, 0, 0, 500_000, tzinfo=UTC)
+    expected = aware.astimezone().replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+    rec = DiagnosisRecord(
+        uuid="r-canon",
+        task_uuid="t-1",
+        job_uuid="j-1",
+        diagnoser_uuid="dg-1",
+        diagnoser_version="v1",
+        target_type=TargetType.TRACE,
+        target_id="trace-canon",
+        metrics=[Metric(name="m1", verdict=Verdict.BAD, reason="bad")],
+        execution=Execution.succeeded(),
+        trace_snapshot={},
+        review_status=ReviewStatus.CONFIRMED,
+        feedback=None,
+        reviewed_by="alice",
+        reviewed_at=aware,
+        diagnosed_at=aware,
+        target_created_at=aware,
+    )
+    store.write_record(rec, attempt=1)
+    row = shared["agentlens_trace"][0]
+    assert row["attributes.reviewed_at"] == expected
+    assert row["attributes.diagnosed_at"] == expected
+    assert row["attributes.target_created_at"] == expected
+
+
+def test_inmemory_signoz_client_handles_multi_task_frozen_diagnoser_or_predicate():
+    """Major #3 regression: multi-task frozen_diagnoser_by_task works on InMemorySignozClient."""
+    shared: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    store = DiagnosisRecordStore(
+        InMemorySignozClient(shared),
+        InMemoryAntcollectorClient(shared),
+        table="agentlens_trace",
+    )
+    now = datetime.now()
+    for uuid, task_uuid, diag_uuid in (
+        ("r-t1-dg1", "t-1", "dg-1"),
+        ("r-t1-dg2", "t-1", "dg-2"),
+        ("r-t2-dg1", "t-2", "dg-1"),
+        ("r-t2-dg2", "t-2", "dg-2"),
+    ):
+        store.write_record(
+            DiagnosisRecord(
+                uuid=uuid,
+                task_uuid=task_uuid,
+                job_uuid="j-1",
+                diagnoser_uuid=diag_uuid,
+                diagnoser_version="v1",
+                target_type=TargetType.TRACE,
+                target_id=f"trace-{uuid}",
+                metrics=[Metric(name="m1", verdict=Verdict.BAD, reason="bad")],
+                execution=Execution.succeeded(),
+                trace_snapshot={},
+                review_status=ReviewStatus.PENDING,
+                feedback=None,
+                reviewed_by=None,
+                reviewed_at=None,
+                diagnosed_at=now,
+                target_created_at=now,
+            )
+        )
+
+    items, total = store.query_record_list(
+        job_uuid="j-1",
+        frozen_diagnoser_by_task={"t-1": ["dg-1"], "t-2": ["dg-2"]},
+        sort_by="uuid",
+        sort_order="asc",
+    )
+    assert total == 2
+    assert [it.uuid for it in items] == ["r-t1-dg1", "r-t2-dg2"]
+
+
 def test_ob_dialect_review_transition_isolation_ties_and_null_timestamps():
     """Execute real SignozObDialect + SignozObClient SQL on JSON attributes schema."""
     engine = _create_ob_sqlite_engine()
     try:
+        # Minor #6 proof: verify the SQLite test UDF faithfully returns 'null' for
+        # JSON_UNQUOTE(JSON_EXTRACT(..., null)) while JSON_VALUE returns SQL NULL.
+        with engine.connect() as conn:
+            probe = conn.execute(
+                text(
+                    "SELECT JSON_UNQUOTE(JSON_EXTRACT('{\"reviewed_at\": null}', "
+                    "'$.\"reviewed_at\"')), "
+                    "JSON_VALUE('{\"reviewed_at\": null}', '$.\"reviewed_at\"')"
+                )
+            ).one()
+            assert probe == ("null", None)
+
         store = DiagnosisRecordStore(
             SignozObClient("", engine=engine),
             InMemoryAntcollectorClient(),
@@ -730,24 +1222,45 @@ def test_ob_dialect_review_transition_isolation_ties_and_null_timestamps():
         )
         assert empty_frozen_total == 0
         assert empty_frozen_items == []
+
+        # Minor #2 regression: org_id containing ":prod" + keyword must bind cleanly.
+        colon_store = DiagnosisRecordStore(
+            SignozObClient("", engine=engine),
+            InMemoryAntcollectorClient(),
+            table="signoz_traces",
+            dialect=SignozObDialect(org_id="org :prod"),
+        )
+        insert_span(
+            org_id="org :prod",
+            timestamp_text="2026-07-19 14:00:00",
+            attrs=make_attrs("R-COLON-ORG", summary="timeout in prod"),
+        )
+        colon_items, colon_total = colon_store.query_record_list(
+            job_uuid="j-auth-1",
+            task_uuid="t-1",
+            keyword="timeout",
+        )
+        assert colon_total == 1
+        assert [it.uuid for it in colon_items] == ["R-COLON-ORG"]
     finally:
         engine.dispose()
 
 
-def test_category_filter_scans_deduplicated_batches_without_50k_cap(monkeypatch):
-    monkeypatch.setattr(store_module, "_CATEGORY_SCAN_BATCH_SIZE", 5)
+def test_category_filter_scans_deduplicated_batches_over_1000_rows_without_count_window():
+    """Major #4 regression: category omits COUNT(*) OVER (), pre-filters in SQL, scales >1000."""
     with closing(_create_flat_sqlite_db()) as conn:
         placeholders = ", ".join("?" for _ in _FLAT_COLUMNS)
         insert_sql = f"INSERT INTO agentlens_trace VALUES ({placeholders})"
         base_time = datetime(2026, 7, 1, 0, 0, 0)
         rows = []
-        for idx in range(18):
-            uuid = f"r-{idx:02d}"
-            cat = "outcome" if idx % 3 == 0 else "process"
+        # 2,500 logical records: 1,250 outcome + 1,250 process; plus 500 appended reviews.
+        for idx in range(2_500):
+            uuid = f"r-{idx:04d}"
+            cat = "outcome" if idx % 2 == 0 else "process"
             body = _body_json(
                 uuid=uuid,
                 job_uuid="j-1",
-                target_id=f"trace-{idx:02d}",
+                target_id=f"trace-{idx:04d}",
                 category=cat,
             )
             rows.append(
@@ -762,15 +1275,17 @@ def test_category_filter_scans_deduplicated_batches_without_50k_cap(monkeypatch)
                     "dg-1",
                     "v1",
                     "trace",
-                    f"trace-{idx:02d}",
+                    f"trace-{idx:04d}",
                     "owner-1",
                     "",
                     "",
                     "bad",
                     "pending",
-                    f"summary-{idx:02d}",
+                    f"summary-{idx:04d}",
                     "",
-                    (base_time + timedelta(seconds=idx)).isoformat(),
+                    (base_time + timedelta(seconds=idx)).isoformat(
+                        sep=" ", timespec="microseconds"
+                    ),
                     (base_time + timedelta(seconds=idx)).isoformat(
                         sep=" ", timespec="microseconds"
                     ),
@@ -778,32 +1293,32 @@ def test_category_filter_scans_deduplicated_batches_without_50k_cap(monkeypatch)
                     body,
                 )
             )
-        # Upgrade r-00 from outcome (attempt=1) to process (attempt=2): must leave outcome set!
+        # Upgrade r-0000 from outcome (attempt=1) to process (attempt=2): must leave outcome set.
         rows.append(
             (
                 "diagnosis_record",
                 (base_time + timedelta(days=1)).isoformat(sep=" ", timespec="microseconds"),
-                "r-00",
+                "r-0000",
                 "t-1",
                 "j-1",
                 "dg-1",
                 "v1",
                 "trace",
-                "trace-00",
+                "trace-0000",
                 "owner-1",
                 "",
                 "",
                 "bad",
                 "confirmed",
-                "summary-00",
-                (base_time + timedelta(days=1)).isoformat(),
-                base_time.isoformat(),
+                "summary-0000",
+                (base_time + timedelta(days=1)).isoformat(sep=" ", timespec="microseconds"),
+                base_time.isoformat(sep=" ", timespec="microseconds"),
                 base_time.isoformat(sep=" ", timespec="microseconds"),
                 2,
                 _body_json(
-                    uuid="r-00",
+                    uuid="r-0000",
                     job_uuid="j-1",
-                    target_id="trace-00",
+                    target_id="trace-0000",
                     category="process",
                 ),
             )
@@ -819,23 +1334,42 @@ def test_category_filter_scans_deduplicated_batches_without_50k_cap(monkeypatch)
             dialect=FlatColumnDialect(),
         )
 
-        # Original outcome records: 0, 3, 6, 9, 12, 15; r-00 changed to process -> 5 remain.
+        # 1,250 outcome minus r-0000 = 1,249 matching records (> _CATEGORY_SCAN_BATCH_SIZE).
+        expected_ids = [f"r-{idx:04d}" for idx in range(2, 2_500, 2)]
         page, total = store.query_record_list(
             job_uuid="j-1",
             task_uuid="t-1",
             category="outcome",
             frozen_diagnoser_by_task={},
             legacy_diagnoser_uuids=[],
-            limit=2,
-            offset=2,
+            limit=50,
+            offset=1_200,
             sort_by="uuid",
             sort_order="asc",
         )
-        assert total == 5
-        assert [it.uuid for it in page] == ["r-09", "r-12"]
-        # Verified multi-batch SQL scanning (18 deduped rows / batch size 5 = 4 batches).
-        assert len(reader.queries) == 4
-        assert all(row_count <= 5 for _, _, row_count in reader.queries)
+        assert total == 1_249
+        assert [it.uuid for it in page] == expected_ids[1_200:]
+        # SQL pre-filter dropped the 1,251 process rows: only 2 batches (1000 + 249), not 3!
+        assert len(reader.queries) == 2
+        assert all("COUNT(*) OVER ()" not in sql for sql, _, _ in reader.queries)
+        assert all("1 AS `_sql_paged`" in sql for sql, _, _ in reader.queries)
+        assert all(
+            row_count <= store_module._CATEGORY_SCAN_BATCH_SIZE
+            for _, _, row_count in reader.queries
+        )
+
+        # Unknown category with no task/legacy match short-circuits without querying SQL.
+        before = len(reader.queries)
+        unknown_items, unknown_total = store.query_record_list(
+            job_uuid="j-1",
+            task_uuid="t-1",
+            category="unknown",
+            frozen_diagnoser_by_task={},
+            legacy_diagnoser_uuids=[],
+        )
+        assert unknown_items == []
+        assert unknown_total == 0
+        assert len(reader.queries) == before
 
 
 def test_http_route_preserves_legacy_fields_and_pagination_over_sql_store():
@@ -867,7 +1401,9 @@ def test_http_route_preserves_legacy_fields_and_pagination_over_sql_store():
                 "summary": f"summary-{idx}",
                 "attempt": 1,
                 "reviewed_at": "",
-                "diagnosed_at": (now + timedelta(minutes=idx)).isoformat(),
+                "diagnosed_at": (now + timedelta(minutes=idx)).isoformat(
+                    sep=" ", timespec="microseconds"
+                ),
                 "target_created_at": now.isoformat(sep=" ", timespec="microseconds"),
                 "record.body": _body_json(
                     uuid=uuid,

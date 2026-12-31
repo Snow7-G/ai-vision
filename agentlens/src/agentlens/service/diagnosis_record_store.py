@@ -53,15 +53,11 @@ def _dict_from_record(r: DiagnosisRecord) -> dict[str, Any]:
     return d
 
 
-def _promoted_target_created_at(value: Any) -> str:
-    target_created_at = normalize_record_datetime(value)
-    if target_created_at is not None and target_created_at.tzinfo is not None:
-        target_created_at = target_created_at.astimezone().replace(tzinfo=None)
-    return (
-        target_created_at.isoformat(sep=" ", timespec="microseconds")
-        if target_created_at is not None
-        else ""
-    )
+def _promoted_datetime(value: Any) -> str:
+    normalized = normalize_record_datetime(value)
+    if normalized is not None and normalized.tzinfo is not None:
+        normalized = normalized.astimezone().replace(tzinfo=None)
+    return normalized.isoformat(sep=" ", timespec="microseconds") if normalized is not None else ""
 
 
 def _promoted_attributes(record: dict[str, Any]) -> dict[str, Any]:
@@ -101,9 +97,9 @@ def _promoted_attributes(record: dict[str, Any]) -> dict[str, Any]:
         "review_status": str(record.get("review_status", "")),
         "summary": derive_summary(result),
         "attempt": int(record.get("attempt", 0)),
-        "reviewed_at": record.get("reviewed_at") or "",
-        "diagnosed_at": record.get("diagnosed_at") or "",
-        "target_created_at": _promoted_target_created_at(record.get("target_created_at")),
+        "reviewed_at": _promoted_datetime(record.get("reviewed_at")),
+        "diagnosed_at": _promoted_datetime(record.get("diagnosed_at")),
+        "target_created_at": _promoted_datetime(record.get("target_created_at")),
     }
     if "source" in record:
         attributes[SOURCE_REFS_ATTRIBUTE] = encode_source_refs(
@@ -324,7 +320,7 @@ _SAFE_QUERY_TS = re.compile(
     r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[Zz]|[+-]\d{2}:\d{2})?$"
 )
 _SAFE_VERSION_TS = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[+-]\d{2}:\d{2})?$"
+    r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:[+-]\d{2}:\d{2})?$"
 )
 _RECORD_VISIBILITY_FLUSH_TIMEOUT_MILLIS = 3_000
 _RECORD_VISIBILITY_TIMEOUT_SECONDS = 5.0
@@ -476,7 +472,12 @@ _NULLABLE_LIST_COLUMNS = frozenset(
     }
 )
 _TOTAL_COUNT_COLUMN = "_total_count"
+_SQL_PAGED_COLUMN = "_sql_paged"
 _CATEGORY_SCAN_BATCH_SIZE = 1_000
+_BODY_HYDRATE_CHUNK_SIZE = 500
+_TERMINAL_REVIEW_STATUSES = (ReviewStatus.CONFIRMED.value, ReviewStatus.FALSE_POSITIVE.value)
+_NON_TERMINAL_REVIEW_STATUSES = (ReviewStatus.CANNOT_JUDGE.value, ReviewStatus.SKIPPED.value)
+_VALID_RECORD_CATEGORIES = frozenset({"outcome", "process", "safety", "system"})
 
 
 def _datetime_rank(value: Any) -> float:
@@ -495,19 +496,32 @@ def _normalize_exp_ver_ids(values: list[str] | None) -> list[str]:
     return normalized
 
 
-def _list_row_version_rank(row: dict[str, Any]) -> tuple[int, float, float, str]:
+def _review_status_rank(value: Any) -> int:
+    text = str(value or "")
+    if text in _TERMINAL_REVIEW_STATUSES:
+        return 2
+    if text in _NON_TERMINAL_REVIEW_STATUSES:
+        return 1
+    return 0
+
+
+def _list_row_version_rank(row: dict[str, Any]) -> tuple[int, float, int, float, int, str]:
     d = _strip_prefix(row)
+    reviewed_at = normalize_record_datetime(d.get("reviewed_at"))
+    status = str(d.get("review_status") or "")
     return (
         int(d.get("attempt") or 0),
         _datetime_rank(d.get("period")),
-        _datetime_rank(d.get("reviewed_at")),
-        str(d.get("review_status") or ""),
+        1 if reviewed_at is not None else 0,
+        _datetime_rank(reviewed_at),
+        _review_status_rank(status),
+        status,
     )
 
 
 def _dedup_list_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     best: dict[str, dict[str, Any]] = {}
-    best_rank: dict[str, tuple[int, float, float, str]] = {}
+    best_rank: dict[str, tuple[int, float, int, float, int, str]] = {}
     for row in rows:
         d = _strip_prefix(row)
         uuid = str(d["uuid"])
@@ -518,12 +532,12 @@ def _dedup_list_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return list(best.values())
 
 
-def _list_order_by_sql(sort_by: str, sort_order: str) -> str:
+def _list_order_by_sql(sort_by: str, sort_order: str, dialect: ColumnDialect) -> str:
     direction = "DESC" if sort_order == "desc" else "ASC"
     col_ref = f"`attributes.{sort_by}`"
     if sort_by in _LIST_DATETIME_SORT_FIELDS:
         null_rank = f"CASE WHEN {col_ref} IS NULL OR {col_ref} = '' THEN 1 ELSE 0 END ASC"
-        sort_expr = f"REPLACE(COALESCE({col_ref}, ''), 'T', ' ') {direction}"
+        sort_expr = f"{dialect.datetime_sort_expr(col_ref)} {direction}"
     else:
         null_rank = f"CASE WHEN {col_ref} IS NULL THEN 1 ELSE 0 END ASC"
         sort_expr = f"{col_ref} {direction}"
@@ -587,7 +601,10 @@ def _sort_list_items(
         raise ValueError(f"unsupported record list sort field: {sort_by!r}")
     if sort_order not in {"asc", "desc"}:
         raise ValueError(f"unsupported record list sort order: {sort_order!r}")
-    items = sorted(items, key=lambda item: item.uuid)
+    if sort_by == "uuid":
+        items = sorted(items, key=lambda item: item.job_uuid)
+    else:
+        items = sorted(items, key=lambda item: (item.uuid, item.job_uuid))
     with_value = [item for item in items if getattr(item, sort_by) is not None]
     without_value = [item for item in items if getattr(item, sort_by) is None]
     if sort_by in _LIST_DATETIME_SORT_FIELDS:
@@ -785,12 +802,18 @@ class DiagnosisRecordStore:
         period_col = self._c("period")
         reviewed_at_col = self.dialect.nullable_text_col("attributes.reviewed_at")
         review_status_col = self.dialect.nullable_text_col("attributes.review_status")
+        terminal_list = ", ".join(f"'{s}'" for s in _TERMINAL_REVIEW_STATUSES)
+        non_terminal_list = ", ".join(f"'{s}'" for s in _NON_TERMINAL_REVIEW_STATUSES)
         return (
             "ROW_NUMBER() OVER ("
             f"PARTITION BY {uuid_col} "
             f"ORDER BY COALESCE({attempt_col}, 0) DESC, "
             f"{period_col} DESC, "
-            f"COALESCE(REPLACE({reviewed_at_col}, 'T', ' '), '') DESC, "
+            f"CASE WHEN {reviewed_at_col} IS NULL OR {reviewed_at_col} = '' "
+            "THEN 0 ELSE 1 END DESC, "
+            f"{self.dialect.datetime_sort_expr(reviewed_at_col)} DESC, "
+            f"CASE WHEN {review_status_col} IN ({terminal_list}) THEN 2 "
+            f"WHEN {review_status_col} IN ({non_terminal_list}) THEN 1 ELSE 0 END DESC, "
             f"COALESCE({review_status_col}, '') DESC"
             ") AS `_rn`"
         )
@@ -835,10 +858,10 @@ class DiagnosisRecordStore:
         task_col = self._c("attributes.task_uuid")
         exp_ver_col = self._c("attributes.exp_ver_id")
         if len(job_uuids) == 1:
-            where = [*self._base_where(), f"{job_col} = '{_esc(job_uuids[0])}'"]
+            filter_where = [f"{job_col} = '{_esc(job_uuids[0])}'"]
         else:
             values = ",".join(f"'{_esc(value)}'" for value in job_uuids)
-            where = [*self._base_where(), f"{job_col} IN ({values})"]
+            filter_where = [f"{job_col} IN ({values})"]
         verdicts: set[str] | None = None
         if isinstance(verdict, list):
             verdicts = {_esc(value) for value in verdict}
@@ -848,27 +871,27 @@ class DiagnosisRecordStore:
             verdicts = {_esc(verdict)}
         if verdicts is not None:
             values = ",".join(f"'{value}'" for value in sorted(verdicts))
-            where.append(f"{verdict_col} IN ({values})")
+            filter_where.append(f"{verdict_col} IN ({values})")
         if owner_id:
             owner_id = _esc(owner_id)
-            where.append(f"{owner_col} = '{owner_id}'")
+            filter_where.append(f"{owner_col} = '{owner_id}'")
         if isinstance(diagnoser_uuid, list):
             diagnoser_uuids = list(dict.fromkeys(diagnoser_uuid))
             if not diagnoser_uuids:
                 return [], 0
             if len(diagnoser_uuids) == 1:
-                where.append(f"{diagnoser_col} = '{_esc(diagnoser_uuids[0])}'")
+                filter_where.append(f"{diagnoser_col} = '{_esc(diagnoser_uuids[0])}'")
             else:
                 values = ",".join(f"'{_esc(value)}'" for value in diagnoser_uuids)
-                where.append(f"{diagnoser_col} IN ({values})")
+                filter_where.append(f"{diagnoser_col} IN ({values})")
         elif diagnoser_uuid:
-            where.append(f"{diagnoser_col} = '{_esc(diagnoser_uuid)}'")
+            filter_where.append(f"{diagnoser_col} = '{_esc(diagnoser_uuid)}'")
         if task_uuid:
-            where.append(f"{task_col} = '{_esc(task_uuid)}'")
+            filter_where.append(f"{task_col} = '{_esc(task_uuid)}'")
         exp_ver_ids = _normalize_exp_ver_ids(exp_ver_id)
         if exp_ver_ids:
             clauses = [f"{exp_ver_col} LIKE '%|{value}|%'" for value in exp_ver_ids]
-            where.append("(" + " OR ".join(clauses) + ")")
+            filter_where.append("(" + " OR ".join(clauses) + ")")
         model_values = [model] if isinstance(model, str) else model or []
         models = {value.strip() for value in model_values if value.strip()}
         if "missing_model" in models:
@@ -888,8 +911,8 @@ class DiagnosisRecordStore:
                 frozen_clauses.append(f"({task_col} = '{_esc(frozen_task_uuid)}' AND {diag_pred})")
             if not frozen_clauses:
                 return [], 0
-            where.append("(" + " OR ".join(frozen_clauses) + ")")
-        where += self._record_time_where(start_time, end_time, task_uuid=task_uuid)
+            filter_where.append("(" + " OR ".join(frozen_clauses) + ")")
+        filter_where += self._record_time_where(start_time, end_time, task_uuid=task_uuid)
 
         if review_status is not None:
             review_status = _esc(review_status)
@@ -899,19 +922,53 @@ class DiagnosisRecordStore:
         if review_status is not None:
             post_where.append(f"`attributes.review_status` = '{review_status}'")
         if keyword:
-            post_parameters["keyword_pattern"] = f"%{_escape_like_pattern(keyword.casefold())}%"
+            post_parameters["keyword_pattern"] = f"%{_escape_like_pattern(keyword.lower())}%"
             post_where.append(
                 "(LOWER(COALESCE(`attributes.target_id`, '')) LIKE :keyword_pattern ESCAPE '!' "
                 "OR LOWER(COALESCE(`attributes.summary`, '')) LIKE :keyword_pattern ESCAPE '!')"
             )
+        if category is not None:
+            category_branches: list[str] = []
+            if category in _VALID_RECORD_CATEGORIES:
+                post_parameters["category_hint"] = f"%{_escape_like_pattern(category)}%"
+                category_branches.append(
+                    "COALESCE(`attributes.record.body`, '') LIKE :category_hint ESCAPE '!'"
+                )
+            for frozen_task_uuid, frozen_diags in (frozen_diagnoser_by_task or {}).items():
+                unique_diags = list(dict.fromkeys(frozen_diags))
+                if not unique_diags:
+                    continue
+                if len(unique_diags) == 1:
+                    diag_pred = f"`attributes.diagnoser_uuid` = '{_esc(unique_diags[0])}'"
+                else:
+                    vals = ",".join(f"'{_esc(d)}'" for d in unique_diags)
+                    diag_pred = f"`attributes.diagnoser_uuid` IN ({vals})"
+                category_branches.append(
+                    f"(`attributes.task_uuid` = '{_esc(frozen_task_uuid)}' AND {diag_pred})"
+                )
+            unique_legacy = list(dict.fromkeys(legacy_diagnoser_uuids or []))
+            if unique_legacy:
+                if len(unique_legacy) == 1:
+                    category_branches.append(
+                        f"`attributes.diagnoser_uuid` = '{_esc(unique_legacy[0])}'"
+                    )
+                else:
+                    vals = ",".join(f"'{_esc(d)}'" for d in unique_legacy)
+                    category_branches.append(f"`attributes.diagnoser_uuid` IN ({vals})")
+            if not category_branches:
+                return [], 0
+            post_where.append("(" + " OR ".join(category_branches) + ")")
         post_where_sql = " AND ".join(post_where)
-        order_by_sql = _list_order_by_sql(sort_by, sort_order)
+        order_by_sql = _list_order_by_sql(sort_by, sort_order, self.dialect)
         row_number_expr = self._dedup_row_number_expr()
         model_col = self.dialect.nullable_text_col("attributes.model")
+        uuid_col = self._c("attributes.uuid")
 
-        def _pre_where_and_params(columns: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
-            predicates = list(where)
-            parameters: dict[str, Any] = dict(post_parameters)
+        def _pre_where_and_params(
+            columns: tuple[str, ...], *, extra_params: dict[str, Any] | None = None
+        ) -> tuple[str, dict[str, Any]]:
+            parameters: dict[str, Any] = dict(extra_params or {})
+            predicates = [*self._base_where(parameters=parameters), *filter_where]
             if models and "attributes.model" in columns:
                 model_params = {f"model_{i}": value for i, value in enumerate(sorted(models))}
                 parameters.update(model_params)
@@ -928,13 +985,22 @@ class DiagnosisRecordStore:
             return self.reader.query(sql)
 
         def _query_page(
-            columns: tuple[str, ...], *, page_limit: int, page_offset: int
+            columns: tuple[str, ...],
+            *,
+            page_limit: int,
+            page_offset: int,
+            include_total: bool,
         ) -> list[dict[str, Any]]:
-            pre_where_sql, parameters = _pre_where_and_params(columns)
+            pre_where_sql, parameters = _pre_where_and_params(columns, extra_params=post_parameters)
             inner_selected = ", ".join(self._select_list_column(column) for column in columns)
             outer_selected = ", ".join(f"`{column}`" for column in columns)
+            meta_col = (
+                f"COUNT(*) OVER () AS `{_TOTAL_COUNT_COLUMN}`"
+                if include_total
+                else f"1 AS `{_SQL_PAGED_COLUMN}`"
+            )
             sql = (
-                f"SELECT {outer_selected}, COUNT(*) OVER () AS `{_TOTAL_COUNT_COLUMN}` "
+                f"SELECT {outer_selected}, {meta_col} "
                 f"FROM (SELECT {inner_selected}, {row_number_expr} "
                 f"FROM {self.table} WHERE {pre_where_sql}) AS `_deduped` "
                 f"WHERE {post_where_sql} "
@@ -944,7 +1010,7 @@ class DiagnosisRecordStore:
             return _execute(sql, parameters)
 
         def _query_count(columns: tuple[str, ...]) -> list[dict[str, Any]]:
-            pre_where_sql, parameters = _pre_where_and_params(columns)
+            pre_where_sql, parameters = _pre_where_and_params(columns, extra_params=post_parameters)
             count_cols = ["attributes.uuid", "attributes.review_status"]
             if keyword:
                 count_cols.extend(["attributes.target_id", "attributes.summary"])
@@ -956,6 +1022,35 @@ class DiagnosisRecordStore:
                 f"WHERE {post_where_sql}"
             )
             return _execute(sql, parameters)
+
+        def _hydrate_page_bodies(page_rows: list[dict[str, Any]], columns: tuple[str, ...]) -> None:
+            page_uuids = list(dict.fromkeys(str(_strip_prefix(row)["uuid"]) for row in page_rows))
+            if not page_uuids:
+                return
+            body_by_uuid: dict[str, Any] = {}
+            uuid_select = self._select_list_column("attributes.uuid")
+            body_select = self._select_list_column("attributes.record.body")
+            for start in range(0, len(page_uuids), _BODY_HYDRATE_CHUNK_SIZE):
+                chunk = page_uuids[start : start + _BODY_HYDRATE_CHUNK_SIZE]
+                chunk_params = {f"page_uuid_{i}": value for i, value in enumerate(chunk)}
+                pre_where_sql, parameters = _pre_where_and_params(
+                    columns, extra_params=chunk_params
+                )
+                placeholders = ", ".join(f":{key}" for key in chunk_params)
+                sql = (
+                    "SELECT `attributes.uuid`, `attributes.record.body` "
+                    f"FROM (SELECT {uuid_select}, {body_select}, {row_number_expr} "
+                    f"FROM {self.table} WHERE {pre_where_sql} "
+                    f"AND {uuid_col} IN ({placeholders})) AS `_page_bodies` "
+                    "WHERE `_rn` = 1"
+                )
+                for body_row in _execute(sql, parameters):
+                    stripped = _strip_prefix(body_row)
+                    body_by_uuid[str(stripped["uuid"])] = stripped.get("record.body", "")
+            for row in page_rows:
+                row_uuid = str(_strip_prefix(row)["uuid"])
+                if row_uuid in body_by_uuid:
+                    row["attributes.record.body"] = body_by_uuid[row_uuid]
 
         def _finalize_in_memory(
             raw_rows: list[dict[str, Any]],
@@ -975,12 +1070,12 @@ class DiagnosisRecordStore:
             if review_status is not None:
                 items = [item for item in items if item.review_status.value == review_status]
             if keyword:
-                normalized_keyword = keyword.casefold()
+                normalized_keyword = keyword.lower()
                 items = [
                     item
                     for item in items
-                    if normalized_keyword in item.target_id.casefold()
-                    or normalized_keyword in item.summary.casefold()
+                    if normalized_keyword in item.target_id.lower()
+                    or normalized_keyword in item.summary.lower()
                 ]
             if exp_ver_ids:
                 items = [
@@ -1000,7 +1095,8 @@ class DiagnosisRecordStore:
             return items[offset : offset + limit], len(items)
 
         columns = list(_LIST_COLUMNS)
-        columns.append("attributes.record.body")
+        if category is not None:
+            columns.append("attributes.record.body")
 
         def _run_resilient(
             fn: Any,
@@ -1032,15 +1128,15 @@ class DiagnosisRecordStore:
                         cols,
                         page_limit=_CATEGORY_SCAN_BATCH_SIZE,
                         page_offset=current_offset,
+                        include_total=False,
                     )
                 )
                 if batch is None:
                     return [], 0
                 if not batch:
                     break
-                if _TOTAL_COUNT_COLUMN not in batch[0]:
+                if _SQL_PAGED_COLUMN not in batch[0]:
                     return _finalize_in_memory(batch)
-                sql_total = int(batch[0][_TOTAL_COUNT_COLUMN])
                 for row in batch:
                     if _matches_record_category(
                         row,
@@ -1052,7 +1148,7 @@ class DiagnosisRecordStore:
                             page_items.append(_list_item_from_row(row))
                         matched_total += 1
                 batch_offset += len(batch)
-                if len(batch) < _CATEGORY_SCAN_BATCH_SIZE or batch_offset >= sql_total:
+                if len(batch) < _CATEGORY_SCAN_BATCH_SIZE:
                     break
             return page_items, matched_total
 
@@ -1064,7 +1160,9 @@ class DiagnosisRecordStore:
                 return [], int(count_rows[0][_TOTAL_COUNT_COLUMN])
             return _finalize_in_memory(count_rows)
 
-        rows = _run_resilient(lambda cols: _query_page(cols, page_limit=limit, page_offset=offset))
+        rows = _run_resilient(
+            lambda cols: _query_page(cols, page_limit=limit, page_offset=offset, include_total=True)
+        )
         if rows is None:
             return [], 0
         if not rows:
@@ -1077,6 +1175,7 @@ class DiagnosisRecordStore:
         if _TOTAL_COUNT_COLUMN not in rows[0]:
             return _finalize_in_memory(rows)
         total = int(rows[0][_TOTAL_COUNT_COLUMN])
+        _hydrate_page_bodies(rows, tuple(columns))
         return [_list_item_from_row(row) for row in rows], total
 
     def query_records_multi(
@@ -1142,7 +1241,7 @@ class DiagnosisRecordStore:
         normalized_reviewed_at = normalize_record_datetime(reviewed_at)
         if normalized_reviewed_at is None:
             return None
-        reviewed_at_literal = normalized_reviewed_at.isoformat(timespec="microseconds")
+        reviewed_at_literal = _promoted_datetime(normalized_reviewed_at)
         start = (normalized_reviewed_at - timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
         end = (datetime.now() + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
         uuid_col = self._c("attributes.uuid")
