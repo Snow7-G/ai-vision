@@ -88,8 +88,17 @@ def canonical_digest(payload: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def is_deterministic_rule_evaluation(diagnosers: Sequence[Any]) -> bool:
-    """Only pure RULE evaluations (no LLM diagnosers) are checkpoint-eligible."""
+def is_deterministic_rule_evaluation(
+    diagnosers: Sequence[Any],
+    *,
+    dataset_spec: Mapping[str, Any] | None = None,
+    execution_policy: Mapping[str, Any] | None = None,
+) -> bool:
+    """Check whether a Task is eligible for deterministic rule batch checkpointing."""
+    if execution_policy is not None:
+        return False
+    if isinstance(dataset_spec, Mapping) and dataset_spec.get("trace_selection") is not None:
+        return False
     present = [d for d in diagnosers if d is not None]
     return bool(present) and all(d.mode == DiagnoserMode.RULE for d in present)
 

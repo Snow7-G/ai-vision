@@ -303,8 +303,9 @@ Worker 收到 `POST /internal/execute` 后：
    「确定性评估批次检查点与断点续跑」），被救援后从最后已提交批次继续执行。旧 attempt 不被主动中止。
    FAILED Task 不自动重试
 
-8. RUNNING Task 不接受取消。Runner 启动后不再读取 Task 控制状态；Rescue 后旧 attempt 可以自然
-   跑完并继续写 DiagnosisRecord
+8. RUNNING Task 不接受取消。未启用检查点的 Task 启动后不再读取 Task 控制状态，Rescue 后旧 attempt
+   可以自然跑完并继续写 DiagnosisRecord；启用检查点的纯确定性规则 Task 在每次批次提交前校验所有权并在被
+   新 attempt 接管时提前中止，避免继续做无效计算或发出过期记录。
 
 9. CAS: RUNNING → SUCCEEDED（或 FAILED），同一条 UPDATE 写入完整 OB Stats。只有 worker/attempt/status
    fence 成功的 attempt 才上报全局终态 TaskStats。
@@ -368,10 +369,12 @@ API: POST /api/v1/job/{uuid}/trigger
 
 ## 确定性评估批次检查点与断点续跑
 
-当 Task 绑定的全部 Diagnoser 均为确定性规则（`mode=rule`，包括内置 Rule、受管副本 Rule 和 Custom Rule）
-且操作固定输入集合时，Runner 以 `EVAL_CHECKPOINT_BATCH_SIZE`（默认 `10` 条输入样本）为批次粒度，将已提交
-进度持久化至 OceanBase 表 `agentlens_task_checkpoint`。含 LLM（`mode=llm`）诊断器的 Task 不启用检查点，
-保持原有整批执行语义；外部 LLM 调用的精确一次（exactly-once）不在本能力范围内。
+当 Task 绑定的全部 Diagnoser 均为确定性规则（`mode=rule`，包括内置 Rule、受管副本 Rule 和 Custom Rule）、
+不包含显式有界快速诊断选择（`trace_selection` / `execution_policy`）且操作固定输入集合时，Runner 以
+`EVAL_CHECKPOINT_BATCH_SIZE`（默认 `10` 条输入样本）为批次粒度，将已提交进度持久化至 OceanBase 表
+`agentlens_task_checkpoint`。含 LLM（`mode=llm`）诊断器的 Task 及显式有界快速诊断（`<= 10` 条且
+`trace-history` 按终态 `attempt` 精确匹配明细）不启用检查点，保持原有整批执行语义；外部 LLM 调用的
+精确一次（exactly-once）不在本能力范围内。
 
 ### 绑定校验与失效回退
 
@@ -392,21 +395,26 @@ API: POST /api/v1/job/{uuid}/trigger
   `observed_window_ids`、`consecutive_failures`）。
 - **批次提交边界**：每批 `N` 条输入在独立的批次累加器副本与内存记录缓冲中执行，无论该批实际落盘的
   `DiagnosisRecord` 数量是否为 0（例如 `save_badcase_only=true` 且全为 GOOD，或全部 pre-evaluate
-  命中），完成该批全部输入后都会先校验当前所有权，再发出该批缓冲的 `DiagnosisRecord`，最后在短事务内提交
-  检查点。批次中途（如第 67 条样本）发生 Worker 丢失时，第 61–67 条的未提交记录与统计均停留在内存中，
-  不会污染存储；替补 Worker 从第 61 条继续，1–60 条绝不重复执行，最终诊断明细与统计与无中断全量运行完全一致。
-- **双层单调围栏**：`commit_checkpoint` 在独立短事务内先对 `agentlens_task` 加行锁（`SELECT ... FOR UPDATE`），
-  严格校验 `(status='running', worker, attempt)` 与当前执行者一致，再校验单调进度（禁止旧 `attempt` 覆写
-  新 `attempt`，禁止同 `attempt` 回退或重复提交相同 `completed_count`）。任一校验失败时过期 Worker 立即停止
-  后续批次并丢弃本地结果。
+  命中），完成该批全部输入后都会先校验当前所有权，再发出该批缓冲的 `DiagnosisRecord`；若该批包含至少一条
+  待落盘明细，则先调用 `flush_records()`（`force_flush`）确保记录已刷出 OTel 缓冲，最后在短事务内提交
+  检查点（若刷盘失败则不推进检查点，避免提交后丢失记录）。批次中途（如第 67 条样本）发生 Worker 丢失时，
+  第 61–67 条的未提交记录与统计均停留在内存中，不会污染存储；替补 Worker 从第 61 条继续，1–60 条绝不
+  重复执行，最终诊断明细与统计与无中断全量运行完全一致。
+- **双层单调围栏与统一锁序**：`commit_checkpoint` 与 `invalidate_if_owned` 在独立短事务内先校验当前
+  Trace 写入权限（`require_current_trace_writers`），再按统一锁序先对 `agentlens_task` 加行锁
+  （`SELECT ... FOR UPDATE`）、后操作 `agentlens_task_checkpoint`，严格校验 `(status='running', worker, attempt)`
+  与单调进度（禁止旧 `attempt` 覆写新 `attempt`，禁止同 `attempt` 回退或重复提交相同 `completed_count`）。
+  启动读取检查点时若发现 `checkpoint.attempt >= task.attempt`，过期 Worker 直接提前中止；任一校验失败时
+  过期 Worker 立即停止后续批次并丢弃本地结果。
 
 ### 生命周期、重试上限与过期清理
 
 - **保留现有 `MAX_TASK_ATTEMPTS` 与记录保留策略**：检查点不放宽 `MAX_TASK_ATTEMPTS` 上限，也不改变
   `TaskCleanupLoop` 的 `TASK_RETENTION_DAYS` 终态 Task 保留规则或 SigNoz 明细保留策略。
-- **救援保留、终态即清**：`RescueLoop` 与进程启动 `reset_orphaned_by_worker` 在 `attempt < MAX_TASK_ATTEMPTS`
+- **救援保留、终态与删除即清**：`RescueLoop` 与进程启动 `reset_orphaned_by_worker` 在 `attempt < MAX_TASK_ATTEMPTS`
   回退 `PENDING` 时保留已提交检查点供替补 Worker 续跑；当达到重试上限标记 `FAILED`，或 Task 通过
-  `mark_succeeded` / `mark_failed` / `cas_cancel` 进入终态，或被删除时，在同一事务内删除对应检查点。
+  `mark_succeeded` / `mark_failed` / `cas_cancel` 进入终态，或被删除，或经 `TraceDeletionGate.withdraw`
+  撤回原生 Trace 数据时，按 `agentlens_task` -> `agentlens_task_checkpoint` 锁序在同一事务内删除对应检查点。
 - **TTL 兜底回收**：每次检查点提交刷新 `expires_at = NOW + EVAL_CHECKPOINT_TTL_SEC`（默认 24 小时）。
   读取时自动拒绝过期检查点，Master `TaskCleanupLoop` 每轮额外按 `expires_at` 索引分批清理过期检查点。
 

@@ -1203,7 +1203,9 @@ class Runner:
         saved_records = 0
         start_idx = 0
         checkpoint_enabled = self._checkpoints is not None and is_deterministic_rule_evaluation(
-            diagnosers
+            diagnosers,
+            dataset_spec=dataset.spec,
+            execution_policy=policy,
         )
         checkpoint_batch_size = (
             self._resolve_checkpoint_batch_size() if checkpoint_enabled else pre_evaluate_batch_size
@@ -1227,6 +1229,14 @@ class Runner:
             )
             existing_checkpoint = self._checkpoints.get_by_task_uuid(task.uuid)
             if existing_checkpoint is not None:
+                if existing_checkpoint.attempt >= task.attempt:
+                    self._log.info(
+                        "runner.stale_attempt_checkpoint_abort",
+                        task_uuid=task.uuid,
+                        attempt=task.attempt,
+                        checkpoint_attempt=existing_checkpoint.attempt,
+                    )
+                    return
                 valid, reject_reason = validate_checkpoint(
                     existing_checkpoint,
                     task_uuid=task.uuid,
@@ -1394,6 +1404,10 @@ class Runner:
                         target_id=record.target_id,
                         verdict=record.verdict.value,
                     )
+                if buffered_records:
+                    flush = getattr(self.records, "flush_records", None)
+                    if callable(flush):
+                        flush()
                 next_saved_records = saved_records + len(buffered_records)
                 now = datetime.now()
                 checkpoint = TaskCheckpoint(

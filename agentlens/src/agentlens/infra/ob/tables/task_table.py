@@ -367,20 +367,22 @@ class TaskTable:
         return r.rowcount > 0
 
     def delete_by_uuid(self, uuid: str) -> bool:
-        self.s.execute(delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid == uuid))
         r = self.s.execute(delete(TaskModel).where(TaskModel.uuid == uuid))
+        self.s.execute(delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid == uuid))
         self.s.commit()
         return r.rowcount > 0
 
     def delete_by_job_uuid(self, job_uuid: str, *, commit: bool = True) -> int:
         task_uuids = list(
-            self.s.scalars(select(TaskModel.uuid).where(TaskModel.job_uuid == job_uuid))
+            self.s.scalars(
+                select(TaskModel.uuid).where(TaskModel.job_uuid == job_uuid).with_for_update()
+            )
         )
+        r = self.s.execute(delete(TaskModel).where(TaskModel.job_uuid == job_uuid))
         if task_uuids:
             self.s.execute(
                 delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid.in_(task_uuids))
             )
-        r = self.s.execute(delete(TaskModel).where(TaskModel.job_uuid == job_uuid))
         if commit:
             self.s.commit()
         return r.rowcount
@@ -408,10 +410,10 @@ class TaskTable:
             return 0, 0
         candidate_ids = [row[0] for row in candidates]
         candidate_uuids = [row[1] for row in candidates]
+        result = self.s.execute(delete(TaskModel).where(TaskModel.id.in_(candidate_ids)))
         self.s.execute(
             delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid.in_(candidate_uuids))
         )
-        result = self.s.execute(delete(TaskModel).where(TaskModel.id.in_(candidate_ids)))
         self.s.commit()
         return len(candidate_ids), result.rowcount
 
@@ -425,29 +427,34 @@ class TaskTable:
         now = datetime.now()
         failed_uuids = list(
             self.s.scalars(
-                select(TaskModel.uuid).where(
+                select(TaskModel.uuid)
+                .where(
                     TaskModel.worker == worker,
                     TaskModel.status.in_([TaskStatus.RUNNING.value, TaskStatus.DISPATCHED.value]),
                     TaskModel.attempt >= max_task_attempts,
                 )
+                .with_for_update()
             )
         )
-        failed = self.s.execute(
-            update(TaskModel)
-            .where(
-                TaskModel.worker == worker,
-                TaskModel.status.in_([TaskStatus.RUNNING.value, TaskStatus.DISPATCHED.value]),
-                TaskModel.attempt >= max_task_attempts,
-            )
-            .values(
-                status=TaskStatus.FAILED.value,
-                finished_at=now,
-                stats=None,
-                msg=_append_expr("failed attempt limit reached: worker restarted"),
-                gmt_modified=now,
-            )
-        )
+        failed_count = 0
         if failed_uuids:
+            failed = self.s.execute(
+                update(TaskModel)
+                .where(
+                    TaskModel.uuid.in_(failed_uuids),
+                    TaskModel.worker == worker,
+                    TaskModel.status.in_([TaskStatus.RUNNING.value, TaskStatus.DISPATCHED.value]),
+                    TaskModel.attempt >= max_task_attempts,
+                )
+                .values(
+                    status=TaskStatus.FAILED.value,
+                    finished_at=now,
+                    stats=None,
+                    msg=_append_expr("failed attempt limit reached: worker restarted"),
+                    gmt_modified=now,
+                )
+            )
+            failed_count = failed.rowcount
             self.s.execute(
                 delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid.in_(failed_uuids))
             )
@@ -467,7 +474,7 @@ class TaskTable:
             )
         )
         self.s.commit()
-        return rescued.rowcount, failed.rowcount
+        return rescued.rowcount, failed_count
 
     def cas_cancel(self, uuid: str) -> bool:
         """status ∈ {PENDING, DISPATCHED} → CANCELED."""

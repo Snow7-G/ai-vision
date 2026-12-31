@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy import BigInteger, create_engine, inspect
+from sqlalchemy import BigInteger, create_engine, inspect, update
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -40,6 +40,8 @@ from agentlens.domain.enums import (
     TaskStatus,
     Verdict,
 )
+from agentlens.domain.errors import Conflict
+from agentlens.domain.execution_policy import bounded_diagnosis_execution_policy
 from agentlens.domain.job import Job
 from agentlens.domain.model_connection import ModelConnection
 from agentlens.domain.task import Task
@@ -51,8 +53,14 @@ from agentlens.domain.task_checkpoint import (
     is_deterministic_rule_evaluation,
     validate_checkpoint,
 )
+from agentlens.domain.trace_source import NativeTraceSource
 from agentlens.infra.antcollector import InMemoryAntcollectorClient
-from agentlens.infra.ob.models import Base, TaskCheckpointModel, TaskModel
+from agentlens.infra.ob.models import (
+    Base,
+    TaskCheckpointModel,
+    TaskModel,
+    TraceDeletionActivityModel,
+)
 from agentlens.infra.ob.tables.dataset_table import DatasetTable
 from agentlens.infra.ob.tables.diagnoser_table import DiagnoserTable
 from agentlens.infra.ob.tables.job_table import JobTable
@@ -67,6 +75,7 @@ from agentlens.service.datasource.signoz import TraceStore
 from agentlens.service.diagnosis_record_store import DiagnosisRecordStore
 from agentlens.service.execution_snapshot import build_execution_snapshot
 from agentlens.service.task_stats_store import TaskStatsStore
+from agentlens.service.trace_deletion import TraceDeletionGate
 from agentlens.utils.uuid_gen import (
     new_dataset_uuid,
     new_diagnoser_uuid,
@@ -1373,3 +1382,413 @@ def test_migration_015_upgrade_and_downgrade():
         migration.downgrade()
         assert "agentlens_task_checkpoint" not in set(inspect(conn).get_table_names())
     engine.dispose()
+
+
+def test_flush_records_runs_before_checkpoint_commit_and_failure_blocks_commit(db_sf, monkeypatch):
+    """B1: Flush non-empty batches before commit, skip 0-record flush, block commit on error."""
+    sf, _ = db_sf
+    store = defaultdict(list)
+    signoz = InMemorySignozClient(store)
+    # 30 samples across 3 batches of 10:
+    # Batch 1 (1..10): 3 BADs (non-empty) -> write -> force_flush -> commit_checkpoint
+    # Batch 2 (11..20): 0 BADs (0-record batch) -> NO force_flush -> commit_checkpoint
+    # Batch 3 (21..30): 2 BADs (non-empty) -> write -> force_flush returns False -> NO commit!
+    _seed_100_samples(signoz, 30)
+
+    events: list[str] = []
+    flush_calls = 0
+
+    class _BufferedAntcollector(InMemoryAntcollectorClient):
+        def __init__(self, shared_store):
+            super().__init__(shared_store)
+            self._pending: list[tuple[str, str, dict, dict, Any, Any]] = []
+            self.fail_on_flush_num: int | None = None
+
+        def write_span(
+            self,
+            table,
+            name,
+            attributes,
+            body,
+            *,
+            start_time=None,
+            end_time=None,
+        ):
+            if name == "diagnosis_record":
+                events.append("write")
+                self._pending.append((table, name, attributes, body, start_time, end_time))
+            else:
+                super().write_span(
+                    table, name, attributes, body, start_time=start_time, end_time=end_time
+                )
+
+        def force_flush(self, timeout_millis: int = 30_000) -> bool:
+            nonlocal flush_calls
+            flush_calls += 1
+            events.append(f"force_flush:{flush_calls}")
+            if self.fail_on_flush_num == flush_calls:
+                self._pending.clear()
+                return False
+            for args in self._pending:
+                super().write_span(
+                    args[0], args[1], args[2], args[3], start_time=args[4], end_time=args[5]
+                )
+            self._pending.clear()
+            return True
+
+    buffered_ac = _BufferedAntcollector(store)
+    buffered_ac.fail_on_flush_num = 2  # Fail flush on batch 3 (2nd non-empty batch)
+
+    original_commit = TaskCheckpointTable.commit_checkpoint
+
+    def spy_commit(self, cp: TaskCheckpoint) -> bool:
+        events.append(f"commit:{cp.completed_count}")
+        return original_commit(self, cp)
+
+    monkeypatch.setattr(TaskCheckpointTable, "commit_checkpoint", spy_commit)
+
+    eval_counts_1: Counter[str] = Counter()
+    _register_deterministic_executor(monkeypatch, name="det_flush_rule", eval_counts=eval_counts_1)
+    task, _, _, _ = _create_frozen_rule_task(
+        sf, executor_name="det_flush_rule", save_badcase_only=True
+    )
+
+    # Intercept mark_failed to simulate worker loss after flush error so we can
+    # inspect the exact checkpoint state before terminal cleanup.
+    runner1, sess1 = _make_runner(
+        sf, signoz, buffered_ac, worker="worker-1/10.0.0.1", batch_size=10
+    )
+    failed_msgs: list[str] = []
+    orig_mark_failed = runner1.tasks.mark_failed
+
+    def intercept_mark_failed(*args, **kwargs):
+        failed_msgs.append(kwargs.get("msg_append", ""))
+        # Verify checkpoint NEVER advanced to 30 before mark_failed runs!
+        with sf() as check_sess:
+            cp = TaskCheckpointTable(session=check_sess).get_by_task_uuid(task.uuid)
+            assert cp is not None
+            assert cp.completed_count == 20
+        # Simulate worker loss rather than terminal fail so replacement can resume batch 3!
+        return False
+
+    monkeypatch.setattr(runner1.tasks, "mark_failed", intercept_mark_failed)
+    try:
+        runner1._run_sync(task.uuid)
+    finally:
+        sess1.close()
+
+    assert len(failed_msgs) == 1
+    assert "ExternalUnavailable" in failed_msgs[0]
+    # Exact event ordering:
+    # Batch 1: 3 writes -> force_flush:1 -> commit:10
+    # Batch 2 (0 records): NO force_flush -> commit:20
+    # Batch 3: 2 writes -> force_flush:2 (failed!) -> NO commit:30!
+    assert events == [
+        "write",
+        "write",
+        "write",
+        "force_flush:1",
+        "commit:10",
+        "commit:20",
+        "write",
+        "write",
+        "force_flush:2",
+    ]
+    assert orig_mark_failed is not None
+
+    # Rescue & run replacement worker with healthy flush -> re-runs batch 3 with zero lost records!
+    with sf() as session:
+        RescueLoop(
+            task_table=TaskTable(session),
+            heartbeat_table=SimpleNamespace(list_alive=lambda _sec: []),
+            dispatch_timeout_sec=60,
+            alive_threshold_sec=30,
+            max_task_attempts=2,
+        )._rescue_running_dead_worker()
+        assert TaskTable(session).cas_dispatch(task.uuid, worker="worker-2/10.0.0.2")
+
+    buffered_ac.fail_on_flush_num = None
+    eval_counts_2: Counter[str] = Counter()
+    _register_deterministic_executor(monkeypatch, name="det_flush_rule", eval_counts=eval_counts_2)
+    runner2, sess2 = _make_runner(
+        sf, signoz, buffered_ac, worker="worker-2/10.0.0.2", batch_size=10
+    )
+    try:
+        runner2._run_sync(task.uuid)
+    finally:
+        sess2.close()
+
+    # Samples 1..20 were NOT repeated; batch 3 (samples 21..30) ran and flushed cleanly!
+    assert all(eval_counts_2[f"sample-{i:03d}"] == 0 for i in range(1, 21))
+    assert all(eval_counts_2[f"sample-{i:03d}"] == 1 for i in range(21, 31))
+    assert len(_normalize_records(buffered_ac)) == 5  # 3 from batch 1 + 2 from batch 3
+    # Batch 3 flushes before commit:30, then terminal TaskStats flushes once on task completion.
+    assert events[-5:] == ["write", "write", "force_flush:3", "commit:30", "force_flush:4"]
+    with sf() as session:
+        done = TaskTable(session).get_by_uuid(task.uuid)
+        assert done is not None and done.status == TaskStatus.SUCCEEDED
+        assert TaskCheckpointTable(session=session).get_by_task_uuid(task.uuid) is None
+
+
+def test_explicit_bounded_quick_run_bypasses_checkpointing(db_sf, monkeypatch):
+    """M1: Explicit trace_selection / execution_policy tasks skip checkpointing."""
+    sf, _ = db_sf
+    store = defaultdict(list)
+    signoz = InMemorySignozClient(store)
+    ac = InMemoryAntcollectorClient(store)
+    selected_ids = [
+        "trace-explicit-01",
+        "trace-explicit-02",
+        "trace-explicit-03",
+        "trace-explicit-04",
+    ]
+    signoz.seed(
+        "trace",
+        [
+            {
+                "trace_id": tid,
+                "space_id": "space-1",
+                "agent_product": "prod-1",
+                "username": "u1",
+                "name": "Turn",
+                "period": f"2026-12-01 10:00:0{idx}",
+                "outcome_kind": "bad",
+            }
+            for idx, tid in enumerate(selected_ids, start=1)
+        ],
+    )
+
+    eval_counts: Counter[str] = Counter()
+    _register_deterministic_executor(monkeypatch, name="det_quick_rule", eval_counts=eval_counts)
+    diag = Diagnoser(
+        uuid=new_diagnoser_uuid(),
+        space_uuid="space-1",
+        agent_uuid="agent-1",
+        name="quick-rule",
+        description="",
+        type=DiagnoserType.BUILTIN,
+        mode=DiagnoserMode.RULE,
+        spec={
+            "executor": "det_quick_rule",
+            "category": "outcome",
+            "weight": 1,
+            "score_role": "quality",
+            "metrics": [{"name": "rule_ok"}],
+        },
+        version="v1",
+        gmt_create=None,
+        gmt_modified=None,
+        creator=None,
+        modifier=None,
+    )
+    policy = bounded_diagnosis_execution_policy(selected_ids)
+    ds = Dataset(
+        uuid=new_dataset_uuid(),
+        space_uuid="space-1",
+        agent_uuid="agent-1",
+        name="ds-quick",
+        description="",
+        type=DatasetType.SIGNOZ,
+        spec={
+            "runtime_type": "custom-runtime",
+            "scope_type": "personal",
+            "space_column": "space_id",
+            "space_filter": "space-1",
+            "username_column": "username",
+            "username": "u1",
+            "agent_product_column": "agent_product",
+            "agent_product_filter": "prod-1",
+            "trace_selection": {"mode": "explicit", "trace_ids": selected_ids},
+            "query": {"table": "trace"},
+        },
+        gmt_create=None,
+        gmt_modified=None,
+        creator=None,
+        modifier=None,
+    )
+    job = Job(
+        uuid=new_job_uuid(),
+        space_uuid="space-1",
+        agent_uuid="agent-1",
+        name="job-quick",
+        description="",
+        trigger_type=JobTriggerType.MANUAL,
+        schedule_cron=None,
+        status=JobStatus.ENABLED,
+        dataset_uuid=ds.uuid,
+        diagnoser_uuids=[diag.uuid],
+        gmt_create=None,
+        gmt_modified=None,
+        creator=None,
+        modifier=None,
+        spec={"save_badcase_only": False},
+    )
+    snapshot = build_execution_snapshot(job, ds, [diag], execution_policy=policy)
+    task = Task(
+        uuid=new_task_uuid(),
+        job_uuid=job.uuid,
+        status=TaskStatus.DISPATCHED,
+        worker="worker-1/10.0.0.1",
+        scheduled_at=datetime(2026, 12, 1, 12, 0, 0),
+        started_at=None,
+        finished_at=None,
+        attempt=0,
+        msg="",
+        gmt_create=None,
+        gmt_modified=None,
+        creator=None,
+        modifier=None,
+        execution_snapshot=snapshot,
+    )
+    with sf() as session:
+        DiagnoserTable(session).insert(diag)
+        DatasetTable(session).insert(ds)
+        JobTable(session).insert(job)
+        TaskTable(session).insert(task)
+
+    assert is_deterministic_rule_evaluation([diag], dataset_spec=ds.spec) is False
+    assert is_deterministic_rule_evaluation([diag], execution_policy=policy) is False
+
+    commit_calls = []
+    monkeypatch.setattr(
+        TaskCheckpointTable, "commit_checkpoint", lambda self, cp: commit_calls.append(cp) or True
+    )
+    runner, sess = _make_runner(sf, signoz, ac, worker="worker-1/10.0.0.1", batch_size=2)
+    try:
+        runner._run_sync(task.uuid)
+    finally:
+        sess.close()
+
+    assert commit_calls == []
+    assert sum(eval_counts.values()) == 4
+    with sf() as session:
+        done = TaskTable(session).get_by_uuid(task.uuid)
+        assert done is not None and done.status == TaskStatus.SUCCEEDED
+
+
+def test_trace_deletion_withdraw_deletes_checkpoints_and_revoked_writer_cannot_commit(db_sf):
+    """M2: TraceDeletionGate.withdraw deletes checkpoints and revoked writers are rejected."""
+    sf, _ = db_sf
+    gate = TraceDeletionGate(sf)
+    cp_table = TaskCheckpointTable(session_factory=sf)
+    source = NativeTraceSource("org", "space-1", "agent-1", "a" * 32, "src-1")
+
+    task, job, _, _ = _create_frozen_rule_task(sf, executor_name="test_fixed")
+    with sf() as session:
+        assert TaskTable(session).cas_start_running(task.uuid, worker="worker-1/10.0.0.1")
+
+    valid_state = {
+        "stats": {"source": {"total": 20, "invalid": 0, "projection_failed": 0}, "diagnosers": {}},
+        "owner_stats": {},
+        "check_examples": {},
+        "observed_window_ids": [],
+        "consecutive_failures": {},
+    }
+    cp = TaskCheckpoint(
+        task_uuid=task.uuid,
+        worker="worker-1/10.0.0.1",
+        attempt=1,
+        schema_version=CHECKPOINT_SCHEMA_VERSION,
+        input_digest="a" * 64,
+        config_digest="b" * 64,
+        batch_size=10,
+        total_inputs=20,
+        completed_count=10,
+        saved_records=0,
+        state=valid_state,
+        expires_at=datetime.now() + timedelta(hours=1),
+    )
+
+    # 1. Revoked trace writer cannot commit or invalidate a checkpoint
+    with gate.writer("space-1", "agent-1"):
+        assert cp_table.commit_checkpoint(cp) is True
+        with sf.begin() as session:
+            session.execute(
+                update(TraceDeletionActivityModel).values(
+                    lease_until=datetime.now() - timedelta(days=1)
+                )
+            )
+        assert gate.prepare("del-cmd-1", [source], revoke_stale=True) is True
+        with pytest.raises(Conflict, match="source_writer_revoked"):
+            cp_table.commit_checkpoint(TaskCheckpoint(**{**cp.__dict__, "completed_count": 20}))
+        with pytest.raises(Conflict, match="source_writer_revoked"):
+            cp_table.invalidate_if_owned(task.uuid, worker="worker-1/10.0.0.1", attempt=1)
+
+    # 2. TraceDeletionGate.withdraw deletes the Task's checkpoint in the same transaction
+    assert cp_table.get_by_task_uuid(task.uuid) is not None
+    gate.capture("del-cmd-1", [source], {task.uuid})
+    assert gate.withdraw("del-cmd-1", [source]) is True
+    assert cp_table.get_by_task_uuid(task.uuid) is None
+    with sf() as session:
+        retired = TaskTable(session).get_by_uuid(task.uuid)
+        assert retired is not None
+        assert retired.execution_snapshot.get("source_data_deleted") is True
+
+
+def test_stale_worker_aborts_immediately_when_loaded_checkpoint_attempt_is_newer(
+    db_sf, monkeypatch
+):
+    """m2: Stale worker seeing existing_checkpoint.attempt >= task.attempt aborts before batch 1."""
+    sf, _ = db_sf
+    store = defaultdict(list)
+    signoz = InMemorySignozClient(store)
+    ac = InMemoryAntcollectorClient(store)
+    _seed_100_samples(signoz, 20)
+
+    eval_counts: Counter[str] = Counter()
+    _register_deterministic_executor(monkeypatch, name="det_stale_startup", eval_counts=eval_counts)
+    task, _, _, _ = _create_frozen_rule_task(sf, executor_name="det_stale_startup")
+
+    # Simulate task already advanced to attempt=2 with a committed attempt-2 checkpoint,
+    # while a stale worker with attempt=1 enters _run_signoz.
+    with sf() as session:
+        assert TaskTable(session).cas_start_running(task.uuid, worker="worker-1/10.0.0.1")
+        row = session.query(TaskModel).filter(TaskModel.uuid == task.uuid).one()
+        row.worker = "worker-2/10.0.0.2"
+        row.attempt = 2
+        session.commit()
+
+    cp_table = TaskCheckpointTable(session_factory=sf)
+    valid_state = {
+        "stats": {"source": {"total": 20, "invalid": 0, "projection_failed": 0}, "diagnosers": {}},
+        "owner_stats": {},
+        "check_examples": {},
+        "observed_window_ids": [],
+        "consecutive_failures": {},
+    }
+    newer_cp = TaskCheckpoint(
+        task_uuid=task.uuid,
+        worker="worker-2/10.0.0.2",
+        attempt=2,
+        schema_version=CHECKPOINT_SCHEMA_VERSION,
+        input_digest="a" * 64,
+        config_digest="b" * 64,
+        batch_size=10,
+        total_inputs=20,
+        completed_count=10,
+        saved_records=1,
+        state=valid_state,
+        expires_at=datetime.now() + timedelta(hours=1),
+    )
+    assert cp_table.commit_checkpoint(newer_cp) is True
+
+    runner_stale, sess_stale = _make_runner(
+        sf, signoz, ac, worker="worker-1/10.0.0.1", batch_size=10
+    )
+    # Simulate stale worker-1 that had already acquired attempt=1 before worker-2 took over
+    stale_task_view = Task(**{**task.__dict__, "status": TaskStatus.RUNNING, "attempt": 1})
+    monkeypatch.setattr(runner_stale.tasks, "cas_start_running", lambda *_a, **_kw: True)
+    monkeypatch.setattr(runner_stale.tasks, "get_by_uuid", lambda _u: stale_task_view)
+    try:
+        runner_stale._run_sync(task.uuid)
+    finally:
+        sess_stale.close()
+
+    # Zero samples evaluated, zero records written, attempt-2 checkpoint completely untouched!
+    assert sum(eval_counts.values()) == 0
+    assert _normalize_records(ac) == []
+    stored = cp_table.get_by_task_uuid(task.uuid)
+    assert stored is not None
+    assert stored.attempt == 2
+    assert stored.worker == "worker-2/10.0.0.2"
+    assert stored.completed_count == 10

@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from agentlens.domain.enums import TaskStatus
 from agentlens.domain.task_checkpoint import TaskCheckpoint
 from agentlens.infra.ob.models import TaskCheckpointModel, TaskModel
+from agentlens.infra.ob.trace_write_authority import require_current_trace_writers
 
 
 def _to_domain(m: TaskCheckpointModel) -> TaskCheckpoint:
@@ -92,6 +93,7 @@ class TaskCheckpointTable:
         """Atomically commit a batch checkpoint under Task attempt and monotonic fences."""
         now = datetime.now()
         with self._use_session() as session:
+            require_current_trace_writers(session)
             task_row = session.scalar(
                 select(TaskModel)
                 .where(TaskModel.uuid == checkpoint.task_uuid)
@@ -159,6 +161,7 @@ class TaskCheckpointTable:
     def invalidate_if_owned(self, task_uuid: str, *, worker: str, attempt: int) -> bool:
         """Delete an incompatible or expired checkpoint if this Worker still owns the Task."""
         with self._use_session() as session:
+            require_current_trace_writers(session)
             task_row = session.scalar(
                 select(TaskModel)
                 .where(TaskModel.uuid == task_uuid)
