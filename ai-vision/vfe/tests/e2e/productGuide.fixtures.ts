@@ -858,6 +858,26 @@ export function guideFixture(
             sections: [],
           },
         },
+        {
+          agent_product: "HiddenPilot",
+          agent_name: "HiddenPilot",
+          display_name: "Hidden Pilot",
+          display_scope: "HIDDEN",
+          category: "CUSTOM",
+          description: "Hidden Pilot",
+          icon: null,
+          capabilities: { supports_trace: true },
+          setup_mode: "CLI",
+          config_guide: {
+            schema: "v2",
+            plugin_key: "hidden-pilot",
+            pilot: {
+              agent_id: "hidden-pilot",
+              platforms: ["macos", "linux"],
+            },
+            sections: [],
+          },
+        },
       ],
     })
   }

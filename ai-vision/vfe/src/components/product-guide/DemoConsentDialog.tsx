@@ -217,6 +217,10 @@ export function DemoConsentDialog({
   const { t } = useTranslation()
   const radioGroup = useId()
   const request = useRef<AbortController | null>(null)
+  const returnedFromPreview = useRef(false)
+  const radioRefs = useRef<
+    Partial<Record<DemoScenario, HTMLInputElement | null>>
+  >({})
   const [scenario, setScenario] = useState<DemoScenario>("guided")
   const [previewOpen, setPreviewOpen] = useState(false)
   const [status, setStatus] = useState<"confirm" | "working" | "error">(
@@ -230,6 +234,12 @@ export function DemoConsentDialog({
     },
     []
   )
+  useEffect(() => {
+    if (!previewOpen && returnedFromPreview.current) {
+      returnedFromPreview.current = false
+      radioRefs.current[scenario]?.focus()
+    }
+  }, [previewOpen, scenario])
 
   const confirm = async () => {
     if (scenario === "pilotCapture") {
@@ -376,7 +386,10 @@ export function DemoConsentDialog({
         {previewOpen ? (
           <PilotCapturePreview
             spaceId={spaceId}
-            onBack={() => setPreviewOpen(false)}
+            onBack={() => {
+              returnedFromPreview.current = true
+              setPreviewOpen(false)
+            }}
             onClose={close}
             onOpenSetupWizard={closeForNavigation}
           />
@@ -408,6 +421,9 @@ export function DemoConsentDialog({
                       }
                     >
                       <input
+                        ref={(element) => {
+                          radioRefs.current[id] = element
+                        }}
                         className="peer sr-only"
                         type="radio"
                         name={radioGroup}

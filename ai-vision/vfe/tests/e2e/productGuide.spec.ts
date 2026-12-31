@@ -3109,6 +3109,7 @@ for (const language of ["en-US", "zh-CN", "ja-JP"] as const) {
       name: new RegExp(text("demo.pilotCapture.toggleLabel")),
     })
     await expect(toggle).not.toBeChecked()
+    await expect(toggle).toBeFocused()
 
     // Default OFF state shows tool metadata only and keeps both configs false.
     const taskPreview = previewDialog.getByTestId("pilot-capture-task-preview")
@@ -3164,6 +3165,26 @@ for (const language of ["en-US", "zh-CN", "ja-JP"] as const) {
     await expect(clientConfig).toContainText('"captureMessageContent": true')
     await expect(otlpConfig).toContainText('"captureMessageContent": true')
 
+    // Back to scenarios preserves keyboard focus on the selected scenario radio and resets toggle on re-entry.
+    await previewDialog
+      .getByRole("button", {
+        name: text("demo.pilotCapture.back"),
+        exact: true,
+      })
+      .click()
+    await expect(
+      picker.getByRole("radio", {
+        name: text("demo.scenarios.pilotCapture.title"),
+      })
+    ).toBeFocused()
+    await picker
+      .getByRole("button", { name: text("demo.openPreview"), exact: true })
+      .click()
+    await expect(toggle).not.toBeChecked()
+    await expect(toggle).toBeFocused()
+    await toggle.check()
+    await expect(toggle).toBeChecked()
+
     // Close and reopen -> resets scenario to Guided and capture toggle to OFF.
     await previewDialog
       .getByRole("button", {
@@ -3207,6 +3228,22 @@ for (const language of ["en-US", "zh-CN", "ja-JP"] as const) {
       })
     ).toBeVisible()
 
+    // Closing the URL-opened Codex setup wizard clears ?setup= and restores focus to the Market tab (not document.body).
+    await page
+      .getByRole("dialog")
+      .getByRole("button", { name: uiText(language, "common.close") })
+      .click()
+    await expect(setupGuide).toHaveCount(0)
+    await expect(page).toHaveURL(
+      (url) =>
+        url.pathname === "/access" &&
+        url.searchParams.get("tab") === "market" &&
+        !url.searchParams.has("setup")
+    )
+    await expect(
+      page.locator('[data-product-guide="agent-market-tab"]')
+    ).toBeFocused()
+
     expect(networkMutations).toEqual([])
     expect(state.demoWrites).toBeUndefined()
     expect(state.creates).toBeUndefined()
@@ -3215,3 +3252,32 @@ for (const language of ["en-US", "zh-CN", "ja-JP"] as const) {
     expect(errors).toEqual([])
   })
 }
+
+test("market ?setup= ignores hidden, integration, and unknown products while opening valid Codex setup", async ({
+  page,
+}) => {
+  for (const ignored of ["HiddenPilot", "langfuse", "UnknownProduct"]) {
+    const { state, errors } = await prepareGuide(
+      page,
+      { noAgent: true, empty: true, guidePending: false },
+      "en-US",
+      `/access?spaceId=${guideSpace}&tab=market&setup=${ignored}`
+    )
+    await expect(
+      page.locator('[data-product-guide="agent-market"]')
+    ).toBeVisible()
+    await expect(page.getByRole("dialog")).toHaveCount(0)
+    expect(state.unexpected).toEqual([])
+    expect(errors).toEqual([])
+  }
+
+  const { state, errors } = await prepareGuide(
+    page,
+    { noAgent: true, empty: true, guidePending: false },
+    "en-US",
+    `/access?spaceId=${guideSpace}&tab=market&setup=Codex`
+  )
+  await expect(page.getByTestId("pilot-setup-guide")).toBeVisible()
+  expect(state.unexpected).toEqual([])
+  expect(errors).toEqual([])
+})

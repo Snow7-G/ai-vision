@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react"
+import { useEffect, useId, useMemo, useRef, useState } from "react"
 import { ArrowLeft, ArrowUpRight, Info, ShieldCheck } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { Link } from "react-router-dom"
@@ -30,7 +30,12 @@ export function PilotCapturePreview({
 }) {
   const { t } = useTranslation()
   const toggleId = useId()
+  const toggleRef = useRef<HTMLInputElement>(null)
   const [captureMessageContent, setCaptureMessageContent] = useState(false)
+
+  useEffect(() => {
+    toggleRef.current?.focus()
+  }, [])
 
   const configPreview = useMemo(
     () => buildPilotCapturePreviewConfig(captureMessageContent),
@@ -74,6 +79,7 @@ export function PilotCapturePreview({
           className="flex cursor-pointer items-start gap-3 rounded-lg border bg-card p-3 text-sm transition-colors focus-within:ring-[3px] focus-within:ring-ring/50 hover:bg-muted/40"
         >
           <input
+            ref={toggleRef}
             id={toggleId}
             type="checkbox"
             className="mt-0.5 size-4 shrink-0 cursor-pointer accent-primary"

@@ -19,6 +19,7 @@ import {
   PILOT_CAPTURE_SIMULATED_TASK,
 } from "../src/components/product-guide/pilotCapturePreviewData.ts"
 import { pilotConfiguration } from "../src/pages/onboarding/pilotSetup.ts"
+import { findAgentMarketSetupCard } from "../src/pages/onboarding/integrations.ts"
 
 const require = createRequire(import.meta.url)
 const sourceRoot = fileURLToPath(new URL("../src", import.meta.url))
@@ -110,6 +111,126 @@ test("setup wizard URL targets Codex on the market tab with the active space", (
   assert.equal(url.searchParams.get("tab"), "market")
   assert.equal(url.searchParams.get("setup"), PILOT_CAPTURE_PREVIEW_PRODUCT)
   assert.equal(url.searchParams.get("spaceId"), "space-a")
+})
+
+test("market setup card resolution shares getAgentMarketGroups visibility and excludes hidden, custom, service, and integration entries", () => {
+  const catalog = [
+    {
+      agent_product: "langfuse",
+      agent_name: "Langfuse",
+      category: "framework",
+      setup_mode: "OTHER",
+      config_guide: { frameworks: [] },
+    },
+    {
+      agent_product: "HiddenPilot",
+      agent_name: "HiddenPilot",
+      display_scope: "HIDDEN",
+      category: "CUSTOM",
+      setup_mode: "CLI",
+      config_guide: {
+        schema: "v2",
+        plugin_key: "hidden-pilot",
+        pilot: { agent_id: "hidden-pilot", platforms: ["macos"] },
+        sections: [],
+      },
+    },
+    {
+      agent_product: "CustomPlaceholder",
+      agent_name: "CUSTOM",
+      category: "CUSTOM",
+      setup_mode: "CLI",
+      config_guide: { schema: "v2", plugin_key: "custom", sections: [] },
+    },
+    {
+      agent_product: "ServiceIdentity",
+      agent_name: "ServiceIdentity",
+      category: "CUSTOM",
+      setup_mode: "CLI",
+      capabilities: { service_identity: true },
+      config_guide: { schema: "v2", plugin_key: "service", sections: [] },
+    },
+    {
+      agent_product: "Codex",
+      agent_name: "Codex",
+      display_scope: "ALL",
+      category: "CUSTOM",
+      setup_mode: "CLI",
+      config_guide: {
+        schema: "v2",
+        plugin_key: "codex",
+        pilot: { agent_id: "codex", platforms: ["macos", "linux", "windows"] },
+        sections: [],
+      },
+    },
+    {
+      agent_product: "Qoder",
+      agent_name: "Qoder",
+      display_scope: "ALL",
+      category: "CUSTOM",
+      setup_mode: "OTHER",
+      config_guide: {
+        schema: "v2",
+        pilot: { agent_id: "qoder", platforms: ["macos", "linux"] },
+        sections: [],
+      },
+    },
+    {
+      agent_product: "QoderCN",
+      agent_name: "QoderCN",
+      display_scope: "ALL",
+      category: "CUSTOM",
+      setup_mode: "OTHER",
+      config_guide: {
+        schema: "v2",
+        pilot: { agent_id: "qoder-cn", platforms: ["macos", "linux"] },
+        sections: [],
+      },
+    },
+    {
+      agent_product: "QoderWorkCN",
+      agent_name: "QoderWorkCN",
+      display_scope: "HIDDEN",
+      category: "CUSTOM",
+      setup_mode: "OTHER",
+      config_guide: {
+        schema: "v2",
+        pilot: { agent_id: "qoder-work-cn", platforms: ["macos", "windows"] },
+        sections: [],
+      },
+    },
+  ]
+
+  for (const ignored of [
+    null,
+    "",
+    "UnknownProduct",
+    "langfuse",
+    "HiddenPilot",
+    "CustomPlaceholder",
+    "ServiceIdentity",
+    "QoderWorkCN",
+  ]) {
+    assert.equal(
+      findAgentMarketSetupCard(ignored, catalog),
+      null,
+      String(ignored)
+    )
+  }
+
+  const codexCard = findAgentMarketSetupCard("Codex", catalog)
+  assert.ok(codexCard)
+  assert.equal(codexCard.agentType.agent_product, "Codex")
+  assert.equal(codexCard.variants, undefined)
+
+  // Family lookup groups only visible members and never leaks HIDDEN variants.
+  const qoderCard = findAgentMarketSetupCard("QoderCN", catalog)
+  assert.ok(qoderCard)
+  assert.equal(qoderCard.agentType.agent_product, "Qoder")
+  assert.deepEqual(
+    qoderCard.variants?.map((variant) => variant.agent_product),
+    ["Qoder", "QoderCN"]
+  )
 })
 
 async function renderDemoDialog(locale: (typeof locales)[number]) {
@@ -456,12 +577,13 @@ for (const locale of locales) {
         openPreviewButton.click()
       })
 
-      // Default OFF state: metadata visible, content fields hidden, both configs false.
+      // Default OFF state: metadata visible, content fields hidden, both configs false, focus moves to toggle.
       const toggle = document.querySelector<HTMLInputElement>(
         'input[type="checkbox"]'
       )
       assert.ok(toggle)
       assert.equal(toggle.checked, false)
+      assert.equal(document.activeElement, toggle)
 
       const taskPreview = document.querySelector(
         '[data-testid="pilot-capture-task-preview"]'
@@ -558,7 +680,7 @@ for (const locale of locales) {
         /"captureMessageContent":\s*true/
       )
 
-      // Back to scenarios and re-entering resets toggle to OFF.
+      // Back to scenarios restores focus to the selected scenario radio; re-entering resets toggle to OFF.
       const backButton = Array.from(document.querySelectorAll("button")).find(
         (button) =>
           button.textContent?.includes(t("productGuide.demo.pilotCapture.back"))
@@ -567,6 +689,11 @@ for (const locale of locales) {
       await act(async () => {
         backButton.click()
       })
+      const returnedPilotRadio = Array.from(
+        document.querySelectorAll<HTMLInputElement>('input[type="radio"]')
+      ).find((input) => input.value === "pilotCapture")
+      assert.ok(returnedPilotRadio)
+      assert.equal(document.activeElement, returnedPilotRadio)
       const reopenPreviewButton = Array.from(
         document.querySelectorAll("button")
       ).find(
@@ -577,11 +704,11 @@ for (const locale of locales) {
       await act(async () => {
         reopenPreviewButton.click()
       })
-      assert.equal(
-        document.querySelector<HTMLInputElement>('input[type="checkbox"]')
-          ?.checked,
-        false
+      const reopenedToggle = document.querySelector<HTMLInputElement>(
+        'input[type="checkbox"]'
       )
+      assert.equal(reopenedToggle?.checked, false)
+      assert.equal(document.activeElement, reopenedToggle)
 
       // Toggle ON again, then unmount/remount (reopen dialog) -> resets scenario to Guided and toggle to OFF.
       await act(async () => {

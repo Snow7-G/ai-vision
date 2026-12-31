@@ -106,7 +106,8 @@ import {
   type ConfigGuideLegacy,
 } from "@/components/agents/guidance/types"
 import {
-  getAgentMarketGroups,
+  findAgentMarketSetupCard,
+  getAgentMarketModalCards,
   getIntegrationProjectIdentity,
   isManualPluginGuide,
   type AgentIntegration,
@@ -233,31 +234,18 @@ interface ModalAgent {
   pilotVariants?: ModalAgent[]
 }
 
-// Group market cards only; each variant retains its own catalog and project identity.
-const pilotMarketFamilies = new Map([
-  ["AntigravityCLI", "Antigravity"],
-  ["CodeBuddyIDEIntl", "CodeBuddyIDE"],
-  ["DoubaoWork", "Doubao"],
-  ["QoderCN", "Qoder"],
-  ["QoderWork", "Qoder"],
-  ["QoderWorkCN", "Qoder"],
-  ["QwenWorkCN", "QwenCodeCLI"],
-  ["TraeCN", "TraeAgent"],
-  ["WorkBuddyAI", "WorkBuddy"],
-])
-const pilotFamilyTitles = new Map([
-  ["Doubao", "doubao"],
-  ["QwenCodeCLI", "qwen"],
-  ["TraeAgent", "trae"],
-])
-
-function marketPilotFamily(agent: AgentTypeData) {
-  return isConfigGuideV2(agent.config_guide) && agent.config_guide.pilot
-    ? (pilotMarketFamilies.get(agent.agent_product) ?? agent.agent_product)
-    : agent.agent_product
-}
-
 // ── Helpers ──
+
+function getMarketCardDisplayName(
+  agent: AgentTypeData,
+  t: TFunction,
+  familyTitleKey?: string,
+  grouped = false
+) {
+  if (familyTitleKey) return t(`pilotOnboarding.family.${familyTitleKey}`)
+  if (grouped && agent.agent_product === "Qoder") return "Qoder"
+  return resolveAgentDisplayName(agent.agent_product, [agent])
+}
 
 function getAgentDescription(
   description: string,
@@ -846,38 +834,21 @@ function resolveSetupModalAgent(
   disabledAgentMap: Map<string, string>,
   t: TFunction
 ): ModalAgent | null {
-  if (!setupProduct) return null
-  const target = agentTypes.find(
-    (agent) => agent.agent_product === setupProduct
+  const card = findAgentMarketSetupCard(setupProduct, agentTypes)
+  if (!card) return null
+  const displayName = getMarketCardDisplayName(
+    card.agentType,
+    t,
+    card.familyTitleKey,
+    Boolean(card.variants)
   )
-  if (!target) return null
-  const family = marketPilotFamily(target)
-  const familyMembers = agentTypes.filter(
-    (agent) => marketPilotFamily(agent) === family
-  )
-  const primaryType =
-    familyMembers.find((member) => member.agent_product === family) ?? target
-  const variants =
-    familyMembers.length > 1
-      ? [
-          primaryType,
-          ...familyMembers.filter((member) => member !== primaryType),
-        ]
-      : undefined
-  const familyTitle =
-    Boolean(variants) && pilotFamilyTitles.get(primaryType.agent_product)
-  const displayName = familyTitle
-    ? t(`pilotOnboarding.family.${familyTitle}`)
-    : variants && primaryType.agent_product === "Qoder"
-      ? "Qoder"
-      : resolveAgentDisplayName(primaryType.agent_product, [primaryType])
   const primary = buildMarketModalAgent(
-    primaryType,
+    card.agentType,
     connectedAgentMap,
     connectedAgentUuidMap,
     disabledAgentMap
   )
-  const pilotVariants = variants?.map((variant) =>
+  const pilotVariants = card.variants?.map((variant) =>
     buildMarketModalAgent(
       variant,
       connectedAgentMap,
@@ -920,20 +891,8 @@ function AgentMarketContent({
     integrations,
     builtInAgents,
     pluginAgents: customAgents,
-  } = getAgentMarketGroups(agentTypes)
-  const pilotFamilies = new Map<string, AgentTypeData[]>()
-  for (const agent of customAgents) {
-    const family = marketPilotFamily(agent)
-    const members = pilotFamilies.get(family) ?? []
-    members.push(agent)
-    pilotFamilies.set(family, members)
-  }
-  const marketCardName = (agent: AgentTypeData, grouped = false) => {
-    const familyTitle = grouped && pilotFamilyTitles.get(agent.agent_product)
-    if (familyTitle) return t(`pilotOnboarding.family.${familyTitle}`)
-    if (grouped && agent.agent_product === "Qoder") return "Qoder"
-    return resolveAgentDisplayName(agent.agent_product, [agent])
-  }
+    pluginCards,
+  } = getAgentMarketModalCards(agentTypes)
   const integrationName = (integration: AgentIntegration) =>
     integration.marketTitleKey
       ? t(integration.marketTitleKey)
@@ -942,21 +901,23 @@ function AgentMarketContent({
     compare(integrationName(left), integrationName(right))
   )
   builtInAgents.sort((left, right) =>
-    compare(marketCardName(left), marketCardName(right))
+    compare(
+      getMarketCardDisplayName(left, t),
+      getMarketCardDisplayName(right, t)
+    )
   )
-  const sortedCustomCards = Array.from(pilotFamilies, ([family, members]) => {
-    const agentType =
-      members.find((member) => member.agent_product === family) ?? members[0]
-    const variants =
-      members.length > 1
-        ? [agentType, ...members.filter((member) => member !== agentType)]
-        : undefined
-    return {
+  const sortedCustomCards = pluginCards
+    .map(({ agentType, variants, familyTitleKey }) => ({
       agentType,
       variants,
-      displayName: marketCardName(agentType, Boolean(variants)),
-    }
-  }).sort((left, right) => compare(left.displayName, right.displayName))
+      displayName: getMarketCardDisplayName(
+        agentType,
+        t,
+        familyTitleKey,
+        Boolean(variants)
+      ),
+    }))
+    .sort((left, right) => compare(left.displayName, right.displayName))
   const builtInThemes = getCardThemes(
     builtInAgents.map((agentType) => agentType.agent_product)
   )
@@ -1230,7 +1191,7 @@ function AgentMarketContent({
                 {
                   background: builtInThemes[index].gradientCss,
                 },
-                marketCardName(agentType)
+                getMarketCardDisplayName(agentType, t)
               )
             )}
           </div>
@@ -2202,8 +2163,12 @@ function SpaceAgentsPage() {
   const activeTab: AccessTab = isAccessTab(tabFromUrl)
     ? tabFromUrl
     : DEFAULT_ACCESS_TAB
+  const [modalAgent, setModalAgent] = useState<ModalAgent | null>(null)
+  const guideTrigger = useRef<HTMLButtonElement | null>(null)
+  const marketTabButton = useRef<HTMLButtonElement | null>(null)
   const setActiveTab = useCallback(
     (nextTab: AccessTab) => {
+      guideTrigger.current = null
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev)
@@ -2220,12 +2185,19 @@ function SpaceAgentsPage() {
     },
     [setSearchParams]
   )
-  const [modalAgent, setModalAgent] = useState<ModalAgent | null>(null)
-  const guideTrigger = useRef<HTMLButtonElement | null>(null)
   const openGuide = (agent: ModalAgent, trigger: HTMLButtonElement) => {
     guideTrigger.current = trigger
     setModalAgent(agent)
   }
+  const returnFocus = useCallback(() => {
+    const trigger = guideTrigger.current
+    guideTrigger.current = null
+    if (trigger?.isConnected) {
+      trigger.focus()
+      return
+    }
+    marketTabButton.current?.focus()
+  }, [])
   const closeModal = useCallback(() => {
     setModalAgent(null)
     if (searchParams.has(ACCESS_SETUP_QUERY_KEY)) {
@@ -2327,6 +2299,7 @@ function SpaceAgentsPage() {
             {tabs.map((tab) => (
               <Button
                 key={tab.key}
+                ref={tab.key === "market" ? marketTabButton : undefined}
                 data-product-guide={
                   tab.key === "market" ? "agent-market-tab" : undefined
                 }
@@ -2376,7 +2349,7 @@ function SpaceAgentsPage() {
           <OnboardingDialog
             modalAgent={activeModalAgent}
             onClose={closeModal}
-            onReturnFocus={() => guideTrigger.current?.focus()}
+            onReturnFocus={returnFocus}
             onRefresh={handleRefresh}
           />
         )}
