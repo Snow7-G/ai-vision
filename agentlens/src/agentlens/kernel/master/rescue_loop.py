@@ -108,6 +108,7 @@ class RescueLoop:
                 values["finished_at"] = now
             else:
                 values["worker"] = None
+                values["progress"] = None
             result = self.tasks.s.execute(
                 update(TaskModel)
                 .where(

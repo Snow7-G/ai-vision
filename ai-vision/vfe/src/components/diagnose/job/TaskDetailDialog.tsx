@@ -7,7 +7,7 @@
  */
 
 import { Link } from "react-router-dom"
-import { useId, useState } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Loader2, X, Trash2 } from "lucide-react"
@@ -42,6 +42,13 @@ import { useSpace } from "@/contexts/SpaceContext"
 
 import { cancelTask, deleteTask, getTask } from "../diagnoseApi"
 import { JudgeRequestSummaryView } from "../JudgeRequestSummaryView"
+import {
+  TASK_LIVE_POLL_INTERVAL_MS,
+  acceptTaskUpdate,
+  isActiveTaskStatus,
+} from "../taskProgress"
+import type { TaskDTO } from "../types"
+import { TaskLiveProgressSection } from "./TaskLiveProgressSection"
 import { TaskStatsContent } from "./TaskOutcomeContent"
 
 interface TaskDetailDialogProps {
@@ -68,6 +75,17 @@ export function TaskDetailDialog({
   const taskReadId = useId()
   const open = !!taskUuid
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
+  const [acceptedTask, setAcceptedTask] = useState<TaskDTO | undefined>(
+    undefined
+  )
+  const lastSeenRef = useRef<{
+    uuid: string
+    status: TaskDTO["status"]
+  } | null>(null)
+
+  if (acceptedTask && acceptedTask.uuid !== taskUuid) {
+    setAcceptedTask(undefined)
+  }
 
   const taskQuery = useQuery({
     queryKey: ["diagnose-task", spaceId, taskUuid, user?.user_uuid, taskReadId],
@@ -76,7 +94,34 @@ export function TaskDetailDialog({
     gcTime: 0,
     staleTime: 0,
     retry: false,
+    refetchOnReconnect: true,
+    refetchInterval: (q) => {
+      const current = q.state.data ?? acceptedTask
+      if (!current) return false
+      return isActiveTaskStatus(current.status)
+        ? TASK_LIVE_POLL_INTERVAL_MS
+        : false
+    },
   })
+
+  useEffect(() => {
+    const incoming = taskQuery.data
+    if (!incoming || incoming.uuid !== taskUuid) return
+    setAcceptedTask((previous) => {
+      const next = acceptTaskUpdate(previous, incoming)
+      const prevSeen = lastSeenRef.current
+      if (
+        prevSeen &&
+        prevSeen.uuid === next.uuid &&
+        isActiveTaskStatus(prevSeen.status) &&
+        !isActiveTaskStatus(next.status)
+      ) {
+        queryClient.invalidateQueries({ queryKey: ["diagnose-tasks"] })
+      }
+      lastSeenRef.current = { uuid: next.uuid, status: next.status }
+      return next
+    })
+  }, [queryClient, taskQuery.data, taskUuid])
 
   const cancelMutation = useMutation({
     mutationFn: () => cancelTask(spaceId, taskUuid!),
@@ -101,7 +146,15 @@ export function TaskDetailDialog({
     onError: (e: Error) => toast.error(e.message),
   })
 
-  const task = taskQuery.isError ? undefined : taskQuery.data
+  const task =
+    acceptedTask && acceptedTask.uuid === taskUuid
+      ? acceptedTask
+      : taskQuery.isError
+        ? undefined
+        : taskQuery.data
+  const isReconnecting =
+    !!task && isActiveTaskStatus(task.status) && taskQuery.isError
+  const isInitialLoading = taskQuery.isLoading && !task
   const scope =
     currentSpace?.id === spaceId &&
     job &&
@@ -154,12 +207,12 @@ export function TaskDetailDialog({
         </DialogHeader>
 
         <div className="min-h-0 flex-1 overflow-y-auto pr-1">
-          {taskQuery.isLoading ? (
+          {isInitialLoading ? (
             <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin" />
               {t("common.loading")}
             </div>
-          ) : taskQuery.error || !task ? (
+          ) : !task ? (
             <div className="rounded border border-dashed p-4 text-center text-xs text-muted-foreground">
               {t("diagnose.job.task.loadFailed")}
             </div>
@@ -177,7 +230,7 @@ export function TaskDetailDialog({
                 <Badge variant="outline" className="text-xs">
                   {t(`diagnose.job.taskStatus.${task.status}`)}
                 </Badge>
-                {!taskQuery.isFetching && task.source_data_deleted ? (
+                {task.source_data_deleted ? (
                   <span role="status" className="ml-2 text-muted-foreground">
                     {t("diagnose.overview.sourceDataDeleted")}
                   </span>
@@ -228,8 +281,7 @@ export function TaskDetailDialog({
               </dt>
               <dd>{task.attempt}</dd>
 
-              {!taskQuery.isFetching &&
-              !task.source_data_deleted &&
+              {!task.source_data_deleted &&
               task.status === "failed" &&
               task.msg ? (
                 <>
@@ -240,7 +292,7 @@ export function TaskDetailDialog({
                 </>
               ) : null}
 
-              {scope && !taskQuery.isFetching && !task.source_data_deleted ? (
+              {scope && !task.source_data_deleted ? (
                 <>
                   <dt className="text-muted-foreground">{t("nav.trace")}</dt>
                   <dd>
@@ -249,11 +301,18 @@ export function TaskDetailDialog({
                 </>
               ) : null}
 
-              {!taskQuery.isFetching &&
-              !task.source_data_deleted &&
-              (task.stats ||
-                task.status === "succeeded" ||
-                task.status === "failed") ? (
+              {!task.source_data_deleted && task.progress ? (
+                <dd className="col-span-full mt-2 min-w-0 text-xs">
+                  <TaskLiveProgressSection
+                    task={task}
+                    reconnecting={isReconnecting}
+                    onRetry={() => void taskQuery.refetch()}
+                  />
+                </dd>
+              ) : null}
+
+              {!task.source_data_deleted &&
+              (task.status === "succeeded" || task.status === "failed") ? (
                 <>
                   <dd className="col-span-full mt-2 min-w-0 text-xs">
                     <TaskStatsContent stats={task.stats} metadata={task} />
