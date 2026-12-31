@@ -605,15 +605,17 @@ class Runner:
             self._close_executors()
 
     def _close_executors(self) -> None:
+        if self._eval_pool is not None:
+            try:
+                self._eval_pool.shutdown(wait=True)
+            finally:
+                self._eval_pool = None
         for executor in self._executor_cache.values():
             try:
                 executor.close()
             except Exception as exc:  # noqa: BLE001
                 self._log.warning("runner.executor_close_failed", error=str(exc))
         self._executor_cache.clear()
-        if self._eval_pool is not None:
-            self._eval_pool.shutdown(wait=True)
-            self._eval_pool = None
 
     def _write_terminal_stats(
         self,

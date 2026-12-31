@@ -493,11 +493,15 @@ class LLMJudge:
                 except JudgeQueueFull as exc:
                     last_err = str(exc)
                     failure_kind = "queue_full"
+                    status_code = None
+                    upstream_error = {}
                     final_error_code = ModelConnectionTestError.UNAVAILABLE
                     break
                 except JudgeQueueTimeout as exc:
                     last_err = str(exc)
                     failure_kind = "queue_timeout"
+                    status_code = None
+                    upstream_error = {}
                     final_error_code = (
                         ModelConnectionTestError.RATE_LIMITED
                         if exc.cooldown_remaining_sec > 0
@@ -553,8 +557,6 @@ class LLMJudge:
                     error_code = _probe_response_error(
                         resp, self.base_url, body_limit_bytes=self.response_limit_bytes or 64 * 1024
                     )
-                    if error_code is not None:
-                        final_error_code = error_code
                     output_limit = bool(resp.extensions.get("response_limit_reached"))
                     try:
                         output_limit = output_limit or resp.json()["choices"][0].get(
@@ -586,6 +588,8 @@ class LLMJudge:
                             if parsed is None
                             else ""
                         )
+                    if parsed is None:
+                        final_error_code = error_code or ModelConnectionTestError.UNAVAILABLE
                     observation = AttemptObservation(
                         "response",
                         status_code,

@@ -65,9 +65,23 @@ def test_connection_key_and_safe_label_never_include_credentials_or_queries():
         connection_key_for("https://api.example.test/v1/", "m1", connection_uuid="mc-123")
         == "connection:mc-123"
     )
-    assert connection_key_for("https://api.example.test/v1/", "m1") == (
+    assert connection_key_for("HTTPS://API.Example.TEST/v1/", "m1") == (
         "endpoint:https://api.example.test/v1|model:m1"
     )
+    sanitized_key = connection_key_for(
+        "HTTPS://user:secret@API.Example.TEST:8443/v1/?token=xyz#frag", "m1"
+    )
+    assert sanitized_key == "endpoint:https://api.example.test:8443/v1|model:m1"
+    assert "user" not in sanitized_key
+    assert "secret" not in sanitized_key
+    assert "token" not in sanitized_key
+    assert "frag" not in sanitized_key
+
+    ipv6_key = connection_key_for("HTTP://user:pw@[2001:DB8::1]:8080/v1/?k=1#f", "m1")
+    assert ipv6_key == "endpoint:http://[2001:db8::1]:8080/v1|model:m1"
+    assert safe_connection_label(ipv6_key) == "endpoint:http://[2001:db8::1]:8080|model:m1"
+
+    assert connection_key_for("not-a-url/", "m1") == "endpoint:not-a-url|model:m1"
     assert safe_connection_label("connection:mc-123") == "connection:mc-123"
     label = safe_connection_label(
         "endpoint:https://user:secret@api.example.test:8443/private/path?token=xyz|model:m1"
@@ -414,6 +428,124 @@ def test_capacity_always_released_on_timeout_exception_and_unexpected_error():
     finally:
         j_ok.close()
     assert coord.snapshot("connection:A").in_flight == 0
+
+
+def test_in_queue_cooldown_fail_fast_logs_cooldown_exceeds_wait_budget(monkeypatch):
+    from agentlens.infra.llm_judge import coordinator as coord_mod
+
+    events: list[tuple[str, dict]] = []
+
+    class _Logger:
+        def warning(self, event, **fields):
+            events.append((event, fields))
+
+        def info(self, event, **fields):
+            events.append((event, fields))
+
+    monkeypatch.setattr(coord_mod, "_log", _Logger())
+    coord = JudgeConnectionCoordinator(
+        CoordinatorPolicy(
+            initial_concurrency=1,
+            max_concurrency=1,
+            max_queue_size=4,
+            max_queue_wait_sec=0.5,
+            max_cooldown_sec=10.0,
+        )
+    )
+    holder = coord.acquire("connection:A")
+    waiter_exc: list[BaseException] = []
+
+    def waiter() -> None:
+        try:
+            coord.acquire("connection:A")
+        except BaseException as exc:  # noqa: BLE001
+            waiter_exc.append(exc)
+
+    t = threading.Thread(target=waiter)
+    t.start()
+    _wait_until(lambda: coord.snapshot("connection:A").queued == 1)
+
+    # Holder hits 429 with 5s cooldown (> waiter's 0.5s deadline) while waiter is queued.
+    holder.record_rate_limit(retry_after_sec=5.0)
+    t.join(timeout=1.0)
+    assert len(waiter_exc) == 1 and isinstance(waiter_exc[0], JudgeQueueTimeout)
+    rejected = [
+        fields for event, fields in events if event == "llm_judge.connection_queue_rejected"
+    ]
+    assert len(rejected) == 1
+    assert rejected[0]["reason"] == "cooldown_exceeds_wait_budget"
+
+
+def test_retry_clears_stale_status_upstream_error_and_error_code():
+    # 1) 429 with upstream metadata -> queue_timeout must clear status & metadata.
+    coord = JudgeConnectionCoordinator(
+        CoordinatorPolicy(
+            initial_concurrency=1,
+            max_concurrency=1,
+            max_queue_size=4,
+            max_queue_wait_sec=0.05,
+            max_cooldown_sec=10.0,
+        )
+    )
+    events: list[tuple[str, dict]] = []
+
+    class _Logger:
+        def warning(self, event, **fields):
+            events.append((event, fields))
+
+    def handler_429(req):
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "5"},
+            json={"error": {"type": "rate_limit_error", "code": "rate_limit_exceeded"}},
+        )
+
+    j1 = LLMJudge(
+        "http://mock-stale.test/v1",
+        "k",
+        "m",
+        max_retries=1,
+        backoff_sec=0,
+        transport=httpx.MockTransport(handler_429),
+        coordinator=coord,
+        connection_key="connection:stale-1",
+    )
+    j1._log = _Logger()
+    try:
+        with pytest.raises(JudgeUnavailable) as exc:
+            j1.judge("p")
+        assert exc.value.code == ModelConnectionTestError.RATE_LIMITED
+    finally:
+        j1.close()
+
+    assert len(events) == 1
+    fields = events[0][1]
+    assert fields["failure_kind"] == "queue_timeout"
+    assert "status_code" not in fields
+    assert "upstream_error_type" not in fields
+    assert "upstream_error_code" not in fields
+
+    # 2) 429 -> 200 unparseable response must reset final_error_code to UNAVAILABLE.
+    responses = iter(
+        [
+            httpx.Response(429, json={"error": {"code": "rate_limit_exceeded"}}),
+            httpx.Response(200, json={"choices": [{"message": {"content": "not json"}}]}),
+        ]
+    )
+    j2 = LLMJudge(
+        "http://mock-stale.test/v1",
+        "k",
+        "m",
+        max_retries=1,
+        backoff_sec=0,
+        transport=httpx.MockTransport(lambda req: next(responses)),
+    )
+    try:
+        with pytest.raises(JudgeUnavailable) as exc2:
+            j2.judge("p")
+        assert exc2.value.code == ModelConnectionTestError.UNAVAILABLE
+    finally:
+        j2.close()
 
 
 def _run_ordered(

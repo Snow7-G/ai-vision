@@ -126,7 +126,19 @@ def connection_key_for(
     """Derive the canonical per-connection isolation key without including credentials."""
     if isinstance(connection_uuid, str) and connection_uuid.strip():
         return f"connection:{connection_uuid.strip()}"
-    normalized_endpoint = endpoint.strip().rstrip("/")
+    raw_endpoint = endpoint.strip()
+    normalized_endpoint = raw_endpoint.rstrip("/")
+    try:
+        parsed = urlsplit(raw_endpoint)
+        port = parsed.port
+    except ValueError:
+        parsed = None
+        port = None
+    if parsed is not None and parsed.scheme and parsed.hostname:
+        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        port_part = f":{port}" if port is not None else ""
+        path = parsed.path.rstrip("/")
+        normalized_endpoint = f"{parsed.scheme.lower()}://{host}{port_part}{path}"
     normalized_model = model.strip()
     return f"endpoint:{normalized_endpoint}|model:{normalized_model}"
 
@@ -138,13 +150,19 @@ def safe_connection_label(connection_key: str) -> str:
     if connection_key.startswith("endpoint:"):
         rest = connection_key[len("endpoint:") :]
         endpoint_part, sep, model_part = rest.partition("|model:")
-        parsed = urlsplit(endpoint_part)
-        host = parsed.hostname or "unknown"
-        port = f":{parsed.port}" if parsed.port else ""
-        scheme = parsed.scheme or "http"
+        try:
+            parsed = urlsplit(endpoint_part)
+            port = parsed.port
+        except ValueError:
+            parsed = None
+            port = None
+        raw_host = parsed.hostname if parsed is not None and parsed.hostname else "unknown"
+        host = f"[{raw_host}]" if ":" in raw_host else raw_host
+        port_part = f":{port}" if port is not None else ""
+        scheme = parsed.scheme.lower() if parsed is not None and parsed.scheme else "http"
         if sep:
-            return f"endpoint:{scheme}://{host}{port}|model:{model_part}"
-        return f"endpoint:{scheme}://{host}{port}"
+            return f"endpoint:{scheme}://{host}{port_part}|model:{model_part}"
+        return f"endpoint:{scheme}://{host}{port_part}"
     return connection_key[:128]
 
 
@@ -395,11 +413,20 @@ class JudgeConnectionCoordinator:
                         now < state.cooldown_until and state.cooldown_until > deadline
                     ):
                         cooldown_remaining = max(0.0, state.cooldown_until - now)
+                        reason = (
+                            "cooldown_exceeds_wait_budget"
+                            if (
+                                remaining > 0
+                                and now < state.cooldown_until
+                                and state.cooldown_until > deadline
+                            )
+                            else "queue_timeout"
+                        )
                         state.total_rejected_timeout += 1
                         _log.warning(
                             "llm_judge.connection_queue_rejected",
                             connection=state.label,
-                            reason="queue_timeout",
+                            reason=reason,
                             cooldown_remaining_sec=round(cooldown_remaining, 3),
                             queued=len(state.waiters),
                             in_flight=state.in_flight,

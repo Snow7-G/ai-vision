@@ -825,6 +825,48 @@ def test_runner_wires_connection_key_and_preserves_bounded_executor_path():
         runner._close_executors()
 
 
+def test_runner_close_executors_shuts_down_eval_pool_before_closing_executors():
+    order: list[str] = []
+    started = threading.Event()
+    release_worker = threading.Event()
+
+    class _Executor:
+        def close(self) -> None:
+            order.append("executor_close")
+
+    runner = Runner(
+        task_table=None,
+        job_table=None,
+        dataset_table=None,
+        diagnoser_table=None,
+        trace_store=None,
+        record_store=None,
+        self_uuid="w",
+    )
+    runner._executor_cache["dg-1"] = _Executor()
+    runner._eval_pool = ThreadPoolExecutor(max_workers=1)
+
+    def in_flight_task() -> None:
+        started.set()
+        release_worker.wait(timeout=2.0)
+        order.append("pool_task_done")
+
+    runner._eval_pool.submit(in_flight_task)
+    assert started.wait(timeout=1.0)
+
+    closer = threading.Thread(target=runner._close_executors)
+    closer.start()
+    time.sleep(0.03)
+    # Executor must NOT be closed while the eval pool task is still running.
+    assert order == []
+    release_worker.set()
+    closer.join(timeout=2.0)
+
+    assert order == ["pool_task_done", "executor_close"]
+    assert runner._eval_pool is None
+    assert runner._executor_cache == {}
+
+
 def _wait_for(predicate, timeout: float = 1.0) -> None:
     deadline = time.monotonic() + timeout
     while not predicate():

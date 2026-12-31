@@ -157,11 +157,13 @@ class Settings(SandboxInputSettings):
     judge_connection_max_queue_wait_sec: float = Field(
         30.0,
         gt=0,
+        allow_inf_nan=False,
         alias="JUDGE_CONNECTION_MAX_QUEUE_WAIT_SEC",
     )
     judge_connection_max_cooldown_sec: float = Field(
         60.0,
         ge=0,
+        allow_inf_nan=False,
         alias="JUDGE_CONNECTION_MAX_COOLDOWN_SEC",
     )
     judge_connection_ramp_up_successes: int = Field(

@@ -1,3 +1,6 @@
+import pytest
+from pydantic import ValidationError
+
 from agentlens.config import Settings
 
 
@@ -64,3 +67,21 @@ def test_intervals_have_sensible_defaults(monkeypatch):
     assert s.custom_rule_worker_pool_size == 3
     assert s.exec_timeout == 5.0
     assert s.log_retention_days == 7
+
+
+@pytest.mark.parametrize(
+    "env_var",
+    ["JUDGE_CONNECTION_MAX_QUEUE_WAIT_SEC", "JUDGE_CONNECTION_MAX_COOLDOWN_SEC"],
+)
+@pytest.mark.parametrize("bad_value", ["nan", "inf", "-inf"])
+def test_judge_coordinator_float_settings_reject_non_finite_values(monkeypatch, env_var, bad_value):
+    monkeypatch.setenv("AGENTLENS_OB_URL", "x")
+    monkeypatch.setenv("AGENTLENS_TOKEN", "x")
+    monkeypatch.setenv("AGENTLENS_HOSTNAME", "h")
+    monkeypatch.setenv("AGENTLENS_IP", "i")
+    monkeypatch.setenv("SIGNOZ_OB_URL", "x")
+    monkeypatch.setenv("SIGNOZ_ORG_ID", "x")
+    monkeypatch.setenv("ANTCOLLECTOR_ENDPOINT", "x")
+    monkeypatch.setenv(env_var, bad_value)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
