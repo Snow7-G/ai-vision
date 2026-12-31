@@ -661,14 +661,21 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 const CALL_LINK_CLASS =
   "shrink-0 rounded-[6px] text-xs leading-5 text-[var(--color-labs)] underline decoration-[var(--color-border-labs)] underline-offset-4 hover:decoration-current focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-labs)]"
 
-function usesReadLabels(call: SkillCallRef) {
-  if (call.status === "error") return call.failedRead === true
-  // Preserve the source-specific labels for successful legacy records.
-  return call.status === "ok" && call.failedRead === undefined && call.derived
+function callStatusKey({ status, failedRead }: SkillCallRef) {
+  if (status === "unknown") return "spanContent.statusUnknown"
+  if (failedRead === undefined)
+    return status === "ok"
+      ? "labs.skill.drawer.callOk"
+      : "labs.skill.drawer.callError"
+  if (status === "ok") return "labs.skill.provenance.nodeOk"
+  return failedRead
+    ? "labs.skill.provenance.readError"
+    : "labs.skill.provenance.nodeError"
 }
 
 function RecentCalls({
   calls,
+  unlinkedScope = "",
   emptyMessage,
   currentTraceId,
   onSelectSpan,
@@ -676,6 +683,7 @@ function RecentCalls({
   traceHref,
 }: {
   calls: SkillCallRef[]
+  unlinkedScope?: string
   emptyMessage?: string
   currentTraceId?: string
   onSelectSpan?: (spanId: string) => void
@@ -697,7 +705,7 @@ function RecentCalls({
           key={
             call.traceId && call.spanId
               ? `${call.traceId}-${call.spanId}`
-              : `unlinked-${index}`
+              : `unlinked-${unlinkedScope}-${index}`
           }
           className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 px-3 py-2.5 sm:flex sm:flex-wrap"
         >
@@ -711,13 +719,7 @@ function RecentCalls({
                   : "bg-[var(--color-bg-hover)] text-[var(--color-text-secondary)]"
             )}
           >
-            {t(
-              call.status === "unknown"
-                ? "spanContent.statusUnknown"
-                : call.status === "error" && call.failedRead === undefined
-                  ? "labs.skill.drawer.callError"
-                  : `labs.skill.provenance.${usesReadLabels(call) ? "read" : "node"}${call.status === "ok" ? "Ok" : "Error"}`
-            )}
+            {t(callStatusKey(call))}
           </span>
           <div className="flex min-w-0 flex-1 flex-col">
             <span className="font-mono text-xs leading-5 break-all text-[var(--color-text-primary)]">
@@ -740,10 +742,10 @@ function RecentCalls({
             <span className="shrink-0 text-xs leading-5 text-[var(--color-text-description)] sm:text-right">
               <span className="block">
                 {t(
-                  usesReadLabels(call)
-                    ? "labs.skill.provenance.readDuration"
-                    : call.status === "error" && call.failedRead === undefined
-                      ? "traceLabels.duration"
+                  call.failedRead === undefined
+                    ? "traceLabels.duration"
+                    : call.failedRead
+                      ? "labs.skill.provenance.readDuration"
                       : "labs.skill.provenance.nodeDuration"
                 )}
               </span>
@@ -1040,6 +1042,7 @@ function SkillCallHistory({
           </p>
           <RecentCalls
             calls={result.calls ?? []}
+            unlinkedScope={JSON.stringify(filters)}
             emptyMessage={
               result.total === 0 && result.unfilteredTotal > 0
                 ? t("labs.skill.drawer.noMatchingCalls")

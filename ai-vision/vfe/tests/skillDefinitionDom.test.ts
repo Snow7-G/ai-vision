@@ -5,11 +5,16 @@ import test from "node:test"
 import { JSDOM } from "jsdom"
 import { act, createElement, type ComponentType, type ReactNode } from "react"
 import ts from "typescript"
-import type { SkillConfig } from "../src/labs/skill/types.ts"
+import type {
+  SkillConfig,
+  SkillHistoryFilters,
+} from "../src/labs/skill/types.ts"
 
 const require = createRequire(import.meta.url)
 
-async function definitionFixture(configs: unknown[] = []) {
+async function definitionFixture(
+  useQuery: (options: { queryKey: unknown[] }) => unknown = () => ({ data: [] })
+) {
   const dom = new JSDOM("<!doctype html><div id='root'></div>", {
     pretendToBeVisual: true,
   })
@@ -61,8 +66,7 @@ async function definitionFixture(configs: unknown[] = []) {
     new Function("require", "exports", outputText)((name: string) => {
       if (name === "react-i18next")
         return { useTranslation: () => ({ t: (key: string) => key }) }
-      if (name === "@tanstack/react-query")
-        return { useQuery: () => ({ data: configs }) }
+      if (name === "@tanstack/react-query") return { useQuery }
       if (name === "./skillApi") return {}
       if (name === "./SkillConfigImportDialog")
         return { SkillConfigImportDialog: () => null }
@@ -279,6 +283,69 @@ test("Skill history classifies failures independently of provenance and requires
     assert.deepEqual(selected, ["other/read", "invocation"])
     assert.match(missing.textContent!, /drawer\.detailsUnavailable/)
     assert.equal(missing.querySelector("button, a"), null)
+  } finally {
+    await ui.cleanup()
+  }
+})
+
+test("Skill history sorting keeps expanded and copied state off other unlinked events", async () => {
+  const events = ["older", "newer"].map((lastError, index) => ({
+    name: "docs",
+    status: "error",
+    failedRead: false,
+    derived: true,
+    agentProduct: "Codex",
+    traceId: "",
+    spanId: "",
+    timestamp: `2026-10-27T0${index}:00:00Z`,
+    durationMs: 7,
+    lastError,
+  }))
+  const ui = await definitionFixture(({ queryKey }) => {
+    const { sort } = queryKey.at(-1) as SkillHistoryFilters
+    const calls = sort === "oldest" ? events : events.toReversed()
+    return { data: { calls, page: 1, totalPages: 1, total: calls.length } }
+  })
+  const { SkillDrawer } = ui.load<{
+    SkillDrawer: ComponentType<Record<string, unknown>>
+  }>("labs/skill/SkillDrawer.tsx")
+  try {
+    Object.defineProperty(ui.document.defaultView!.navigator, "clipboard", {
+      value: { writeText: async () => {} },
+    })
+    await ui.renderNode(
+      createElement(SkillDrawer, {
+        skillName: "docs",
+        stat: null,
+        history: { params: { agentProduct: "Codex" } },
+        onClose() {},
+      })
+    )
+    const tab = ui.document.querySelectorAll<HTMLElement>('[role="tab"]')[1]
+    await act(async () => tab.focus())
+    const sort = ui.document.querySelector<HTMLSelectElement>(
+      '[aria-label="labs.skill.topic.historySort"]'
+    )!
+    const changeSort = (value: string) =>
+      act(async () => {
+        sort.value = value
+        sort.dispatchEvent(new Event("change", { bubbles: true }))
+      })
+    await changeSort("oldest")
+    const first = ui.document.querySelector("li")!
+    assert.match(first.textContent!, /older/)
+    await act(async () => {
+      first.querySelectorAll("summary").forEach((summary) => summary.click())
+      first.querySelector("button")!.click()
+    })
+    assert.equal(first.querySelectorAll("details[open]").length, 2)
+    assert.match(first.textContent!, /labs\.skill\.topic\.copied/)
+    await changeSort("recent")
+    const next = ui.document.querySelector("li")!
+    assert.match(next.textContent!, /newer/)
+    assert.equal(next.querySelectorAll("details[open]").length, 0)
+    assert.doesNotMatch(next.textContent!, /labs\.skill\.topic\.copied/)
+    assert.match(next.textContent!, /labs\.common\.copy/)
   } finally {
     await ui.cleanup()
   }
