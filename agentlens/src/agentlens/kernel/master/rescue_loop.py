@@ -1,10 +1,10 @@
 import asyncio
 from datetime import datetime, timedelta
 
-from sqlalchemy import select, text, update
+from sqlalchemy import delete, select, text, update
 
 from agentlens.domain.enums import TaskStatus
-from agentlens.infra.ob.models import TaskModel
+from agentlens.infra.ob.models import TaskCheckpointModel, TaskModel
 from agentlens.infra.ob.tables.heartbeat_table import HeartbeatTable
 from agentlens.infra.ob.tables.task_table import TaskTable
 from agentlens.logging import get_logger
@@ -40,6 +40,15 @@ class RescueLoop:
     def _rescue_dispatched_timeout(self) -> None:
         now = datetime.now()
         before = now - timedelta(seconds=self.timeout)
+        failed_uuids = list(
+            self.tasks.s.scalars(
+                select(TaskModel.uuid).where(
+                    TaskModel.status == TaskStatus.DISPATCHED.value,
+                    TaskModel.gmt_modified < before,
+                    TaskModel.attempt >= self.max_task_attempts,
+                )
+            )
+        )
         failed = self.tasks.s.execute(
             text("""
             UPDATE agentlens_task
@@ -54,6 +63,10 @@ class RescueLoop:
                 "max_task_attempts": self.max_task_attempts,
             },
         )
+        if failed_uuids:
+            self.tasks.s.execute(
+                delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid.in_(failed_uuids))
+            )
         rescued = self.tasks.s.execute(
             text("""
             UPDATE agentlens_task
@@ -120,6 +133,9 @@ class RescueLoop:
             if result.rowcount == 0:
                 continue
             if limit_reached:
+                self.tasks.s.execute(
+                    delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid == m.uuid)
+                )
                 self._log.info(
                     "rescue.limit_exceeded",
                     task_uuid=m.uuid,

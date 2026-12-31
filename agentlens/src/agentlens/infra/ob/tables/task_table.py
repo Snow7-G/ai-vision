@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from agentlens.domain.enums import TaskStatus
 from agentlens.domain.task import Task
 from agentlens.domain.task_stats import TaskStats
-from agentlens.infra.ob.models import TaskModel
+from agentlens.infra.ob.models import TaskCheckpointModel, TaskModel
 from agentlens.infra.ob.trace_write_authority import require_current_trace_writers
 
 
@@ -327,6 +327,8 @@ class TaskTable:
             )
             .values(**values)
         )
+        if r.rowcount > 0:
+            self.s.execute(delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid == uuid))
         self.s.commit()
         return r.rowcount > 0
 
@@ -359,15 +361,25 @@ class TaskTable:
             )
             .values(**values)
         )
+        if r.rowcount > 0:
+            self.s.execute(delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid == uuid))
         self.s.commit()
         return r.rowcount > 0
 
     def delete_by_uuid(self, uuid: str) -> bool:
+        self.s.execute(delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid == uuid))
         r = self.s.execute(delete(TaskModel).where(TaskModel.uuid == uuid))
         self.s.commit()
         return r.rowcount > 0
 
     def delete_by_job_uuid(self, job_uuid: str, *, commit: bool = True) -> int:
+        task_uuids = list(
+            self.s.scalars(select(TaskModel.uuid).where(TaskModel.job_uuid == job_uuid))
+        )
+        if task_uuids:
+            self.s.execute(
+                delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid.in_(task_uuids))
+            )
         r = self.s.execute(delete(TaskModel).where(TaskModel.job_uuid == job_uuid))
         if commit:
             self.s.commit()
@@ -380,20 +392,25 @@ class TaskTable:
             TaskStatus.FAILED.value,
             TaskStatus.CANCELED.value,
         )
-        candidate_ids = list(
-            self.s.scalars(
-                select(TaskModel.id)
+        candidates = list(
+            self.s.execute(
+                select(TaskModel.id, TaskModel.uuid)
                 .where(
                     TaskModel.status.in_(terminal),
                     TaskModel.finished_at < cutoff,
                 )
                 .order_by(TaskModel.finished_at.asc(), TaskModel.id.asc())
                 .limit(batch_size)
-            )
+            ).all()
         )
-        if not candidate_ids:
+        if not candidates:
             self.s.commit()
             return 0, 0
+        candidate_ids = [row[0] for row in candidates]
+        candidate_uuids = [row[1] for row in candidates]
+        self.s.execute(
+            delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid.in_(candidate_uuids))
+        )
         result = self.s.execute(delete(TaskModel).where(TaskModel.id.in_(candidate_ids)))
         self.s.commit()
         return len(candidate_ids), result.rowcount
@@ -406,6 +423,15 @@ class TaskTable:
     ) -> tuple[int, int]:
         """Recover this worker's orphaned tasks within the attempt limit."""
         now = datetime.now()
+        failed_uuids = list(
+            self.s.scalars(
+                select(TaskModel.uuid).where(
+                    TaskModel.worker == worker,
+                    TaskModel.status.in_([TaskStatus.RUNNING.value, TaskStatus.DISPATCHED.value]),
+                    TaskModel.attempt >= max_task_attempts,
+                )
+            )
+        )
         failed = self.s.execute(
             update(TaskModel)
             .where(
@@ -421,6 +447,10 @@ class TaskTable:
                 gmt_modified=now,
             )
         )
+        if failed_uuids:
+            self.s.execute(
+                delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid.in_(failed_uuids))
+            )
         rescued = self.s.execute(
             update(TaskModel)
             .where(
@@ -453,5 +483,7 @@ class TaskTable:
                 gmt_modified=now,
             )
         )
+        if r.rowcount > 0:
+            self.s.execute(delete(TaskCheckpointModel).where(TaskCheckpointModel.task_uuid == uuid))
         self.s.commit()
         return r.rowcount > 0
