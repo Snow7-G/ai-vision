@@ -420,6 +420,7 @@ def test_100_samples_slow_mock_model_cooperative_cancel_stops_immediately(monkey
     assert final["status"] == "canceled"
     assert final["cancel_requested_at"] == accepted["cancel_requested_at"]
     assert final["finished_at"] is not None
+    assert "saved_records=2" in final["msg"]
     assert final["stats"]["source_complete"] is False
 
     # Known token/request usage retained; no fictitious caps on unbounded task.
@@ -1062,3 +1063,149 @@ async def test_internal_execute_semaphore_released_after_canceled_run(monkeypatc
     finish.set()
     await internal.drain_execute_tasks()
     assert not internal._EXECUTION_SEMAPHORE.locked()
+
+
+def test_cancellation_monitor_throttles_backoff_db_polls_and_wakes_immediately_on_local_cancel():
+    """Backoff sleep caps DB polling to <=3 polls/1.0s and wakes in <50ms on local cancel."""
+    # (a) 1.0s retry backoff fires <= 3 DB polls (not a 20+ QPS polling storm).
+    poll_calls = 0
+
+    def counting_poll() -> bool:
+        nonlocal poll_calls
+        poll_calls += 1
+        return False
+
+    attempts = 0
+
+    def flaky_once(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(503, json={"error": {"type": "server_error"}})
+        return _good_judge_response(
+            {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        )
+
+    monitor = cancel_mod.TaskCancellationMonitor(
+        "t-throttle-1",
+        poll_remote=counting_poll,
+        poll_interval_sec=0.5,
+    )
+    judge = LLMJudge(
+        "https://mock-judge.test/v1",
+        "test-key",
+        "mock-slow-model",
+        backoff_sec=1.0,
+        max_retries=1,
+        transport=httpx.MockTransport(flaky_once),
+    )
+    try:
+        with monitor:
+            result = judge.judge(
+                "test",
+                cancel_check=monitor.is_cancelled,
+                cancel_sleep=monitor.sleep,
+            )
+    finally:
+        judge.close()
+
+    assert attempts == 2
+    assert result["metrics"][0]["verdict"] == "good"
+    assert poll_calls <= 3, f"expected <=3 DB polls over 1.0s backoff, got {poll_calls}"
+
+    # (b) signal_local_cancel() wakes an in-progress backoff sleep in <50ms.
+    wake_attempts = 0
+
+    def always_503(_request: httpx.Request) -> httpx.Response:
+        nonlocal wake_attempts
+        wake_attempts += 1
+        return httpx.Response(503, json={"error": {"type": "server_error"}})
+
+    wake_monitor = cancel_mod.TaskCancellationMonitor(
+        "t-fast-wake-1",
+        poll_remote=lambda: False,
+        poll_interval_sec=5.0,
+    )
+    wake_judge = LLMJudge(
+        "https://mock-judge.test/v1",
+        "test-key",
+        "mock-slow-model",
+        backoff_sec=10.0,
+        max_retries=1,
+        transport=httpx.MockTransport(always_503),
+    )
+    signaled_at: list[float] = []
+
+    def fire_cancel():
+        signaled_at.append(time.perf_counter())
+        cancel_mod.signal_local_cancel("t-fast-wake-1")
+
+    timer = threading.Timer(0.05, fire_cancel)
+    timer.start()
+    try:
+        with wake_monitor:
+            with pytest.raises(TaskCancelledError):
+                wake_judge.judge(
+                    "test",
+                    cancel_check=wake_monitor.is_cancelled,
+                    cancel_sleep=wake_monitor.sleep,
+                )
+        woke_at = time.perf_counter()
+    finally:
+        timer.cancel()
+        wake_judge.close()
+
+    assert wake_attempts == 1
+    assert signaled_at, "cancel timer did not fire"
+    wake_latency = woke_at - signaled_at[0]
+    assert wake_latency < 0.05, (
+        f"expected <50ms local cancel wakeup, got {wake_latency * 1000:.1f}ms"
+    )
+
+
+def test_finalize_canceled_handles_source_writer_revoked_without_crashing(sqlite_sf):
+    """Runner._finalize_canceled must not crash if source writer is revoked during stats write."""
+    signoz = InMemorySignozClient()
+    antcollector = InMemoryAntcollectorClient(signoz._tables)
+    job, ds, diag, conn = _seed_llm_job(sqlite_sf, signoz, sample_count=2)
+    task = _insert_dispatched_task(sqlite_sf, job, ds, diag, conn, worker="worker-1")
+
+    revocation_checked = []
+
+    def revoke_writer() -> None:
+        revocation_checked.append(True)
+        raise Conflict("source_writer_revoked")
+
+    with sqlite_sf() as session:
+        table = TaskTable(session)
+        assert table.cas_start_running(task.uuid, "worker-1") is True
+        canceling_task = table.request_cancel(task.uuid)
+        assert canceling_task is not None
+        assert canceling_task.status == TaskStatus.CANCELING
+
+        runner = Runner(
+            task_table=table,
+            job_table=JobTable(session),
+            dataset_table=DatasetTable(session),
+            diagnoser_table=DiagnoserTable(session),
+            model_connection_table=ModelConnectionTable(session),
+            trace_store=TraceStore(signoz),
+            record_store=DiagnosisRecordStore(signoz, antcollector, table="diagnosis_record"),
+            task_stats_store=TaskStatsStore(signoz, antcollector, table="diagnosis_record"),
+            self_uuid="worker-1",
+            session_factory=sqlite_sf,
+            trace_deletion=SimpleNamespace(gate=SimpleNamespace(check_publication=revoke_writer)),
+        )
+        from agentlens.kernel.worker.runner import _RunAcc
+
+        acc = _RunAcc(
+            business_time=datetime.now(),
+            execution_snapshot=canceling_task.execution_snapshot,
+        )
+        acc.saved_records = 1
+        assert runner._finalize_canceled(canceling_task, job.space_uuid, acc) is True
+        assert revocation_checked == [True]
+        final = table.get_by_uuid(task.uuid)
+        assert final is not None
+        assert final.status == TaskStatus.CANCELED
+        assert "saved_records=1" in final.msg

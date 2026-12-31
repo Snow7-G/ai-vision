@@ -205,6 +205,7 @@ def judge_prepared_input(
     *,
     attempts: AttemptHooks | None = None,
     cancel_check: Callable[[], bool] | None = None,
+    cancel_sleep: Callable[[float], None] | None = None,
     on_observation: Callable[[AttemptObservation], None] | None = None,
 ) -> dict[str, Any]:
     """Call Judge without changing the legacy pure-text method shape."""
@@ -219,6 +220,8 @@ def judge_prepared_input(
         kwargs["attempts"] = attempts
     if cancel_check is not None:
         kwargs["cancel_check"] = cancel_check
+    if cancel_sleep is not None:
+        kwargs["cancel_sleep"] = cancel_sleep
     if on_observation is not None:
         kwargs["on_observation"] = on_observation
     return judge.judge(prepared.rendered_prompt, **kwargs)
@@ -232,6 +235,7 @@ class LlmMetricExecutor(Executor):
         self._judge: LLMJudge | None = judge
         self.attempt_hooks_for: Callable[[str], AttemptHooks] | None = None
         self.cancel_check: Callable[[], bool] | None = None
+        self.cancel_sleep: Callable[[float], None] | None = None
         self.on_judge_observation: Callable[[AttemptObservation], None] | None = None
 
     def _judge_client(self) -> LLMJudge:
@@ -279,6 +283,7 @@ class LlmMetricExecutor(Executor):
                 prepared,
                 attempts=hooks,
                 cancel_check=self.cancel_check,
+                cancel_sleep=self.cancel_sleep,
                 on_observation=self.on_judge_observation,
             )
             if "judge_requests" in output:
@@ -350,6 +355,8 @@ class LlmMetricExecutor(Executor):
             }
             if self.cancel_check is not None:
                 classify_kwargs["cancel_check"] = self.cancel_check
+            if self.cancel_sleep is not None:
+                classify_kwargs["cancel_sleep"] = self.cancel_sleep
             if self.on_judge_observation is not None:
                 classify_kwargs["on_observation"] = self.on_judge_observation
             output = self._judge_client().judge(prompt, **classify_kwargs)

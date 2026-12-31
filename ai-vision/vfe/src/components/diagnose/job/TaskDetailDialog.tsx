@@ -197,7 +197,7 @@ export function TaskDetailDialog({
                 <Badge variant="outline" className="text-xs">
                   {t(`diagnose.job.taskStatus.${task.status}`)}
                 </Badge>
-                {!taskQuery.isFetching && task.source_data_deleted ? (
+                {!taskQuery.isPending && task.source_data_deleted ? (
                   <span role="status" className="ml-2 text-muted-foreground">
                     {t("diagnose.overview.sourceDataDeleted")}
                   </span>
@@ -262,7 +262,7 @@ export function TaskDetailDialog({
               </dt>
               <dd>{task.attempt}</dd>
 
-              {!taskQuery.isFetching &&
+              {!taskQuery.isPending &&
               !task.source_data_deleted &&
               task.status === "failed" &&
               task.msg ? (
@@ -274,7 +274,7 @@ export function TaskDetailDialog({
                 </>
               ) : null}
 
-              {scope && !taskQuery.isFetching && !task.source_data_deleted ? (
+              {scope && !taskQuery.isPending && !task.source_data_deleted ? (
                 <>
                   <dt className="text-muted-foreground">{t("nav.trace")}</dt>
                   <dd>
@@ -283,7 +283,7 @@ export function TaskDetailDialog({
                 </>
               ) : null}
 
-              {!taskQuery.isFetching &&
+              {!taskQuery.isPending &&
               !task.source_data_deleted &&
               (task.stats ||
                 task.judge_request_summary_state === "available" ||

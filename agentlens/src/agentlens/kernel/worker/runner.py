@@ -291,6 +291,7 @@ class _RunAcc:
         self.business_time = business_time
         self._owner_enabled = owner_enabled
         self._consecutive_failures: dict[str, int] = {}
+        self.saved_records: int = 0
 
     def _scopes(self, owner_id):
         yield "", self.stats
@@ -520,35 +521,42 @@ class Runner:
         job_space_uuid: str,
         acc: _RunAcc,
         *,
-        saved_records: int = 0,
+        saved_records: int | None = None,
     ) -> bool:
         acc.mark_source_incomplete()
         mark_canceled = getattr(self.tasks, "mark_canceled", None)
         if not callable(mark_canceled):
             return False
+        resolved_saved_records = acc.saved_records if saved_records is None else saved_records
         usage = self._unbounded_usage()
         extra = {"judge_request_ledger": usage} if usage is not None else {}
         marked = mark_canceled(
             task.uuid,
             worker=self.self_uuid,
             attempt=task.attempt,
-            msg_append=f"saved_records={saved_records}" if saved_records else "",
+            msg_append=f"saved_records={resolved_saved_records}" if resolved_saved_records else "",
             stats=acc.stats,
             **extra,
         )
         if marked:
-            self._write_terminal_stats(
-                task=task,
-                job_uuid=task.job_uuid,
-                acc=acc,
-                status=TaskStatus.CANCELED,
-                space_uuid=job_space_uuid,
-            )
+            try:
+                self._write_terminal_stats(
+                    task=task,
+                    job_uuid=task.job_uuid,
+                    acc=acc,
+                    status=TaskStatus.CANCELED,
+                    space_uuid=job_space_uuid,
+                )
+            except Conflict as exc:
+                if str(exc) == "source_writer_revoked":
+                    self._log.info("runner.source_writer_revoked", task_uuid=task.uuid)
+                    return True
+                raise
             self._log.info(
                 "runner.canceled",
                 task_uuid=task.uuid,
                 attempt=task.attempt,
-                saved_records=saved_records,
+                saved_records=resolved_saved_records,
             )
         else:
             self._log.info(
@@ -564,7 +572,7 @@ class Runner:
         job_space_uuid: str,
         acc: _RunAcc,
         *,
-        saved_records: int = 0,
+        saved_records: int | None = None,
     ) -> bool:
         if not self._poll_cancel_requested(task.uuid):
             return False
@@ -672,7 +680,7 @@ class Runner:
 
         except Exception as e:  # noqa: BLE001
             acc = self._active_acc or _RunAcc(execution_snapshot=self._execution_snapshot)
-            if task is not None and cancel_monitor.is_cancelled():
+            if task is not None and cancel_monitor.is_cancelled(force=True):
                 self._finalize_canceled(task, job_space_uuid, acc)
                 return
             if isinstance(e, Conflict) and str(e) == "source_writer_revoked":
@@ -891,8 +899,15 @@ class Runner:
             if isinstance(executor, LlmMetricExecutor):
                 if self._cancel_monitor is not None:
                     executor.cancel_check = self._cancel_monitor.is_cancelled
-                if policy is None and self._usage_tracker is not None:
-                    executor.on_judge_observation = self._usage_tracker.record
+                    executor.cancel_sleep = self._cancel_monitor.sleep
+                else:
+                    executor.cancel_check = None
+                    executor.cancel_sleep = None
+                executor.on_judge_observation = (
+                    self._usage_tracker.record
+                    if policy is None and self._usage_tracker is not None
+                    else None
+                )
             if policy is not None and isinstance(executor, LlmMetricExecutor):
                 if task is None or self._request_ledger is None:
                     raise AttemptAuditError("bounded Task requires independent request sessions")
@@ -1610,6 +1625,7 @@ class Runner:
                 )
                 self.records.write_record(record, attempt=task.attempt)
                 saved_records += 1
+                acc.saved_records += 1
                 self._log.debug(
                     "runner.record_written",
                     task_uuid=task.uuid,

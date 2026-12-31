@@ -108,6 +108,7 @@ async function setupCancelPage(
   ]
 
   let cancelCalls = 0
+  let tasksListRequests = 0
 
   await page.route("**/spaces/space-a/members", (route) =>
     route.fulfill({ json: { code: 0, data: { items: [] } } })
@@ -119,6 +120,7 @@ async function setupCancelPage(
       return ok({ items: [job], total: 1 })
     }
     if (pathname.endsWith("/tasks")) {
+      tasksListRequests += 1
       return ok({ items: tasks, total: tasks.length })
     }
     if (
@@ -195,6 +197,7 @@ async function setupCancelPage(
       }
     },
     getCancelCalls: () => cancelCalls,
+    getTasksListRequests: () => tasksListRequests,
   }
 }
 
@@ -225,13 +228,20 @@ test("authorized user cancels a running task from execution history and sees can
   ).toHaveCount(0)
   await saveEvidence(page, "02-execution-history-canceling.png")
 
-  // Worker drains in-flight call and converges to final "Canceled" state.
+  // Worker drains in-flight call and automatic 2s polling converges Canceling -> Canceled.
+  const pollsBeforeAutoRefresh = ctx.getTasksListRequests()
   ctx.finishWorkerCancel()
-  await ctx.history.getByRole("button", { name: "Refresh" }).click()
   await expect(ctx.history.locator('[data-task-status="canceled"]')).toHaveText(
-    "Canceled"
+    "Canceled",
+    { timeout: 6000 }
   )
+  const pollsAfterCanceled = ctx.getTasksListRequests()
+  expect(pollsAfterCanceled).toBeGreaterThan(pollsBeforeAutoRefresh)
   await saveEvidence(page, "03-execution-history-canceled.png")
+
+  // Once all rows are terminal (Canceled / Succeeded), automatic 2s polling stops.
+  await page.waitForTimeout(2500)
+  expect(ctx.getTasksListRequests()).toBe(pollsAfterCanceled)
 
   // Open Task Detail Dialog -> displays Cancel Requested timestamp + retained usage (0 vs Unknown).
   await ctx.history.getByRole("button", { name: /task-run-001/ }).click()

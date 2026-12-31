@@ -423,6 +423,7 @@ class LLMJudge:
         attribution: bool = False,
         logprobs: bool | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        cancel_sleep: Callable[[float], None] | None = None,
         on_observation: Callable[[AttemptObservation], None] | None = None,
     ) -> dict[str, Any]:
         """评判一条。耗尽重试仍失败 → JudgeUnavailable。"""
@@ -565,7 +566,11 @@ class LLMJudge:
             if attempt < retry_count:
                 if cancel_check is not None and cancel_check():
                     raise TaskCancelledError("task canceled before judge retry")
-                self._sleep_with_cancel(self.backoff_sec * (attempt + 1), cancel_check)
+                self._sleep_with_cancel(
+                    self.backoff_sec * (attempt + 1),
+                    cancel_check=cancel_check,
+                    cancel_sleep=cancel_sleep,
+                )
         log_fields: dict[str, Any] = {
             "err": last_err,
             "model": self.model,
@@ -582,19 +587,26 @@ class LLMJudge:
         raise error
 
     @staticmethod
-    def _sleep_with_cancel(seconds: float, cancel_check: Callable[[], bool] | None) -> None:
+    def _sleep_with_cancel(
+        seconds: float,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+        cancel_sleep: Callable[[float], None] | None = None,
+    ) -> None:
+        if cancel_sleep is not None:
+            cancel_sleep(seconds)
+            return
         if cancel_check is None:
             time.sleep(seconds)
             return
-        remaining = float(seconds)
-        while remaining > 0:
+        deadline = time.monotonic() + max(float(seconds), 0.0)
+        while True:
             if cancel_check():
                 raise TaskCancelledError("task canceled during judge retry backoff")
-            step = min(remaining, 0.05)
-            time.sleep(step)
-            remaining -= step
-        if cancel_check():
-            raise TaskCancelledError("task canceled during judge retry backoff")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(remaining, 0.5))
 
     def _post(self, url: str, payload: dict, headers: dict) -> httpx.Response:
         if self.response_limit_bytes is None:
