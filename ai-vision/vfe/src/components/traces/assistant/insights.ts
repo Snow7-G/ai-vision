@@ -95,24 +95,31 @@ export function insightQuestion(id: Insight, t: Translate) {
   })
 }
 
+type ConsecutiveToolGroup = GroupStats & {
+  consecutiveFailures: ConsecutiveFailureSummary
+}
+
+function isConsecutiveToolGroup(g: GroupStats): g is ConsecutiveToolGroup {
+  return g.kind === "tool" && !!g.consecutiveFailures
+}
+
+function compareConsecutiveToolGroups(
+  a: ConsecutiveToolGroup,
+  b: ConsecutiveToolGroup
+) {
+  return (
+    b.consecutiveFailures.maxRunLength - a.consecutiveFailures.maxRunLength ||
+    b.consecutiveFailures.failureCount - a.consecutiveFailures.failureCount ||
+    b.errors - a.errors
+  )
+}
+
 export function consecutiveToolGroups(
   stats: Analysis
 ): ConsecutiveFailureGroup[] {
   return stats.groups
-    .filter(
-      (
-        g
-      ): g is GroupStats & { consecutiveFailures: ConsecutiveFailureSummary } =>
-        g.kind === "tool" && !!g.consecutiveFailures
-    )
-    .sort(
-      (a, b) =>
-        b.consecutiveFailures.maxRunLength -
-          a.consecutiveFailures.maxRunLength ||
-        b.consecutiveFailures.failureCount -
-          a.consecutiveFailures.failureCount ||
-        b.errors - a.errors
-    )
+    .filter(isConsecutiveToolGroup)
+    .sort(compareConsecutiveToolGroups)
     .map((g) => ({
       label: g.label,
       total: g.total,
@@ -186,26 +193,19 @@ export function insightAnswer(
         supported: false,
       }
     const consecutive = toolGroups
-      .filter((g) => !!g.consecutiveFailures)
-      .sort(
-        (a, b) =>
-          b.consecutiveFailures!.maxRunLength -
-            a.consecutiveFailures!.maxRunLength ||
-          b.consecutiveFailures!.failureCount -
-            a.consecutiveFailures!.failureCount ||
-          b.errors - a.errors
-      )
+      .filter(isConsecutiveToolGroup)
+      .sort(compareConsecutiveToolGroups)
     const cause = /\bwhy\b|cause|原因|为什么|为何|なぜ|根因/i.test(question)
     if (consecutive.length) {
       const selected = consecutive.slice(0, 5)
       const totalRuns = consecutive.reduce(
-        (sum, g) => sum + g.consecutiveFailures!.runCount,
+        (sum, g) => sum + g.consecutiveFailures.runCount,
         0
       )
       const refs = [
         ...new Set(
           selected.flatMap((g) =>
-            g.consecutiveFailures!.runs.flatMap((run) => run.refs)
+            g.consecutiveFailures.runs.flatMap((run) => run.refs)
           )
         ),
       ].slice(0, 5)

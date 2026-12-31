@@ -119,6 +119,7 @@ const summarizeRuns = (calls, groupId) => {
       }
     }
   }
+  order.sort((a, b) => a.firstRef - b.firstRef);
   let failureCount = 0;
   let maxRunLength = 0;
   for (const entry of order) {
@@ -268,7 +269,7 @@ export async function analyze(rows: EvidenceRow[], signal: AbortSignal) {
       QUERY,
       {
         maxRows: labels.length + 1,
-        maxResultBytes: 8192 + labels.length * 1024,
+        maxResultBytes: 8192 + labels.length * 2048,
       },
       signal
     )

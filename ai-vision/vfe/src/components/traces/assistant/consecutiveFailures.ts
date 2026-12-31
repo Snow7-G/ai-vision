@@ -34,13 +34,17 @@ type SiblingTool = {
   endNs: bigint | null
 }
 
-function parseNanoBigInt(value?: string | bigint): bigint | null {
-  if (typeof value === "bigint") return value >= 0n ? value : null
-  if (typeof value === "string" && /^\d+$/.test(value)) {
-    const parsed = BigInt(value)
-    return parsed >= 0n ? parsed : null
-  }
-  return null
+function parseNanoBigInt(value?: string): bigint | null {
+  return value && /^\d+$/.test(value) ? BigInt(value) : null
+}
+
+export function msToNsBigInt(ms: number): bigint | null {
+  if (!Number.isFinite(ms) || ms < 0) return null
+  const whole = Math.trunc(ms)
+  if (!Number.isSafeInteger(whole)) return null
+  return (
+    BigInt(whole) * 1_000_000n + BigInt(Math.round((ms - whole) * 1_000_000))
+  )
 }
 
 function intervalNs(row: EvidenceRow): {
@@ -49,23 +53,16 @@ function intervalNs(row: EvidenceRow): {
 } {
   const startNs =
     parseNanoBigInt(row.startNs) ??
-    (row.startMs !== null && Number.isFinite(row.startMs) && row.startMs >= 0
-      ? BigInt(Math.round(row.startMs * 1_000_000))
-      : null)
+    (row.startMs !== null ? msToNsBigInt(row.startMs) : null)
   if (startNs === null) return { startNs: null, endNs: null }
   const explicitEnd = parseNanoBigInt(row.endNs)
   if (explicitEnd !== null) {
     return { startNs, endNs: explicitEnd >= startNs ? explicitEnd : null }
   }
-  if (
-    row.durationMs !== null &&
-    Number.isFinite(row.durationMs) &&
-    row.durationMs >= 0
-  ) {
-    return {
-      startNs,
-      endNs: startNs + BigInt(Math.round(row.durationMs * 1_000_000)),
-    }
+  const durationNs =
+    row.durationMs !== null ? msToNsBigInt(row.durationMs) : null
+  if (durationNs !== null) {
+    return { startNs, endNs: startNs + durationNs }
   }
   return { startNs, endNs: null }
 }
@@ -104,21 +101,27 @@ function annotateParentSiblings(
     }
   }
 
-  const isStrictlySequential = (i: number) => {
-    if (i <= 0 || i >= siblings.length) return false
-    const prev = siblings[i - 1]
-    const curr = siblings[i]
-    if (prev.startNs >= curr.startNs) return false
-    if (i >= 2 && siblings[i - 2].startNs === prev.startNs) return false
-    if (i + 1 < siblings.length && curr.startNs === siblings[i + 1].startNs)
-      return false
-    // Ensure prev itself did not overlap any earlier sibling under this parent.
-    if (i >= 2) {
-      const prevMaxEnd = maxEndBefore[i - 1]
-      if (prevMaxEnd === null || prevMaxEnd > prev.startNs) return false
+  const isUnambiguous = (i: number) => {
+    if (i < 0 || i >= siblings.length) return false
+    const item = siblings[i]
+    if (i > 0) {
+      const maxEnd = maxEndBefore[i]
+      if (
+        maxEnd === null ||
+        maxEnd > item.startNs ||
+        siblings[i - 1].startNs >= item.startNs
+      )
+        return false
     }
-    const maxEnd = maxEndBefore[i]
-    return maxEnd !== null && maxEnd <= curr.startNs
+    if (i + 1 < siblings.length) {
+      if (
+        item.endNs === null ||
+        item.endNs > siblings[i + 1].startNs ||
+        item.startNs >= siblings[i + 1].startNs
+      )
+        return false
+    }
+    return true
   }
 
   let run: TimedSiblingTool[] = []
@@ -132,7 +135,7 @@ function annotateParentSiblings(
           runRecovery: null,
         }
       }
-      if (nextIndex < siblings.length && isStrictlySequential(nextIndex)) {
+      if (nextIndex < siblings.length && isUnambiguous(nextIndex)) {
         const next = siblings[nextIndex]
         const last = run[run.length - 1]
         if (
@@ -154,11 +157,14 @@ function annotateParentSiblings(
 
   for (let i = 0; i < siblings.length; i++) {
     const item = siblings[i]
+    if (!isUnambiguous(i)) {
+      flush(i)
+      continue
+    }
     if (item.status === "error" && item.toolLabel !== null) {
       if (run.length > 0) {
         const prev = run[run.length - 1]
         if (
-          isStrictlySequential(i) &&
           item.toolLabel === prev.toolLabel &&
           item.service === prev.service
         ) {

@@ -28,6 +28,7 @@ import { reportedTotal } from "../../traces-otel/usage.ts"
 import { getModelSpanPresentation } from "../shared/modelSpanPresentation.ts"
 import { resolveReportedInputKind } from "../shared/traceUserInput.ts"
 import { resolveMcpSpanInfo } from "../../../labs/mcp/mcpSpanInfo.ts"
+import { msToNsBigInt } from "./consecutiveFailures.ts"
 
 /** Local drill-down keys plus measured fields only. Never copy IO or metadata. */
 export type EvidenceRow = {
@@ -82,13 +83,10 @@ function resolveEndNs(
   }
   const nanos = parseDurationNs(durationNano)
   if (nanos !== null) return startNs + nanos
-  if (
-    fallbackDurationMs !== null &&
-    fallbackDurationMs !== undefined &&
-    Number.isFinite(fallbackDurationMs) &&
-    fallbackDurationMs >= 0
-  )
-    return startNs + BigInt(Math.round(fallbackDurationMs * 1_000_000))
+  if (fallbackDurationMs !== null && fallbackDurationMs !== undefined) {
+    const fallbackNs = msToNsBigInt(fallbackDurationMs)
+    if (fallbackNs !== null) return startNs + fallbackNs
+  }
   return null
 }
 

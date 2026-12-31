@@ -789,3 +789,261 @@ test("BigInt nanosecond comparisons treat touching intervals as consecutive and 
   ])
   assert.equal((await run(lfOverlap)).groups[0].consecutiveFailures, undefined)
 })
+
+test("symmetric sibling sequentiality rejects forward overlaps, overlapping recovery calls and missing end before later siblings", async () => {
+  // 1. Forward overlap on second failure: A fail [10,20], A fail [20,30], B ok [25,28]
+  const forwardOverlap = nativeSpans([
+    nativeToolSpan(
+      "a1",
+      "A",
+      BASE_NS + 10n * MS_NS,
+      BASE_NS + 20n * MS_NS,
+      "ERROR"
+    ),
+    nativeToolSpan(
+      "a2",
+      "A",
+      BASE_NS + 20n * MS_NS,
+      BASE_NS + 30n * MS_NS,
+      "ERROR"
+    ),
+    nativeToolSpan(
+      "b1",
+      "B",
+      BASE_NS + 25n * MS_NS,
+      BASE_NS + 28n * MS_NS,
+      "OK"
+    ),
+  ])
+  assert.equal(
+    (await run(forwardOverlap)).groups.find((g) => g.label === "A")
+      ?.consecutiveFailures,
+    undefined
+  )
+
+  // 2. Overlap on recovery call: A fail [10,20], A fail [20,30], A ok [30,50], B fail [35,40]
+  const overlapRecovery = nativeSpans([
+    nativeToolSpan(
+      "a1",
+      "A",
+      BASE_NS + 10n * MS_NS,
+      BASE_NS + 20n * MS_NS,
+      "ERROR"
+    ),
+    nativeToolSpan(
+      "a2",
+      "A",
+      BASE_NS + 20n * MS_NS,
+      BASE_NS + 30n * MS_NS,
+      "ERROR"
+    ),
+    nativeToolSpan(
+      "a3",
+      "A",
+      BASE_NS + 30n * MS_NS,
+      BASE_NS + 50n * MS_NS,
+      "OK"
+    ),
+    nativeToolSpan(
+      "b1",
+      "B",
+      BASE_NS + 35n * MS_NS,
+      BASE_NS + 40n * MS_NS,
+      "ERROR"
+    ),
+  ])
+  assert.deepEqual(
+    (await run(overlapRecovery)).groups.find((g) => g.label === "A")
+      ?.consecutiveFailures,
+    {
+      runCount: 1,
+      failureCount: 2,
+      maxRunLength: 2,
+      runs: [
+        {
+          count: 2,
+          firstRef: 1,
+          lastRef: 2,
+          refs: [1, 2],
+          immediateSuccessRef: null,
+        },
+      ],
+    }
+  )
+
+  // 3. Missing end time before a later sibling: A fail [10,20], A fail [20,null], B ok [21,25]
+  const missingEndBeforeSibling = nativeSpans([
+    nativeToolSpan(
+      "a1",
+      "A",
+      BASE_NS + 10n * MS_NS,
+      BASE_NS + 20n * MS_NS,
+      "ERROR"
+    ),
+    nativeToolSpan("a2", "A", BASE_NS + 20n * MS_NS, undefined, "ERROR"),
+    nativeToolSpan(
+      "b1",
+      "B",
+      BASE_NS + 21n * MS_NS,
+      BASE_NS + 25n * MS_NS,
+      "OK"
+    ),
+  ])
+  assert.equal(
+    (await run(missingEndBeforeSibling)).groups.find((g) => g.label === "A")
+      ?.consecutiveFailures,
+    undefined
+  )
+})
+
+test("epoch-ms fallback converts touching EvidenceRows without float64 drift", async () => {
+  const rows: EvidenceRow[] = [
+    {
+      ...empty,
+      id: "e1",
+      callType: "tool",
+      tool: "epoch.tool",
+      parentId: "root",
+      status: "error",
+      startMs: 1_790_000_000_000,
+      durationMs: 10,
+    },
+    {
+      ...empty,
+      id: "e2",
+      callType: "tool",
+      tool: "epoch.tool",
+      parentId: "root",
+      status: "error",
+      startMs: 1_790_000_000_010,
+      durationMs: 10,
+    },
+    {
+      ...empty,
+      id: "e3",
+      callType: "tool",
+      tool: "epoch.tool",
+      parentId: "root",
+      status: "ok",
+      startMs: 1_790_000_000_020,
+      durationMs: 10,
+    },
+  ]
+  const [group] = (await run(rows)).groups
+  assert.deepEqual(group.consecutiveFailures, {
+    runCount: 1,
+    failureCount: 2,
+    maxRunLength: 2,
+    runs: [
+      {
+        count: 2,
+        firstRef: 1,
+        lastRef: 2,
+        refs: [1, 2],
+        immediateSuccessRef: 3,
+      },
+    ],
+  })
+})
+
+test("multi-tool dense trace (100 tools x 5 runs of 5 failures) stays within AVA byte budget and orders cross-parent runs chronologically", async () => {
+  // 100 distinct failing tools x 5 runs x (5 failures + 1 success) = 3,000 calls.
+  const spans = []
+  let offset = 0n
+  for (let toolIndex = 0; toolIndex < 100; toolIndex++) {
+    const toolName = `dense-tool-${toolIndex}`
+    for (let runIndex = 0; runIndex < 5; runIndex++) {
+      for (let step = 0; step < 6; step++) {
+        const start = BASE_NS + offset * 10n * MS_NS
+        const end = start + 10n * MS_NS
+        offset += 1n
+        spans.push(
+          nativeToolSpan(
+            `t${toolIndex}-r${runIndex}-s${step}`,
+            toolName,
+            start,
+            end,
+            step === 5 ? "OK" : "ERROR",
+            { parent: "root" }
+          )
+        )
+      }
+    }
+  }
+  const stats = await run(nativeSpans(spans))
+  assert.equal(stats.total, 3000)
+  assert.equal(stats.groups.length, 100)
+  for (const group of stats.groups) {
+    assert.equal(group.total, 30)
+    assert.equal(group.errors, 25)
+    assert.equal(group.consecutiveFailures?.runCount, 5)
+    assert.equal(group.consecutiveFailures?.failureCount, 25)
+    assert.equal(group.consecutiveFailures?.maxRunLength, 5)
+    assert.equal(group.consecutiveFailures?.runs.length, 5)
+  }
+
+  // Cross-parent runs for the same tool are emitted in chronological firstRef order.
+  const crossParent = nativeSpans([
+    // Interleaved parents: p1 starts at [1,2], p2 runs at [3,4], p1 runs again at [5,6].
+    nativeToolSpan("p1-1", "shared", BASE_NS, BASE_NS + 10n * MS_NS, "ERROR", {
+      parent: "p1",
+    }),
+    nativeToolSpan(
+      "p1-2",
+      "shared",
+      BASE_NS + 10n * MS_NS,
+      BASE_NS + 20n * MS_NS,
+      "ERROR",
+      { parent: "p1" }
+    ),
+    nativeToolSpan(
+      "p2-1",
+      "shared",
+      BASE_NS + 20n * MS_NS,
+      BASE_NS + 30n * MS_NS,
+      "ERROR",
+      { parent: "p2" }
+    ),
+    nativeToolSpan(
+      "p2-2",
+      "shared",
+      BASE_NS + 30n * MS_NS,
+      BASE_NS + 40n * MS_NS,
+      "ERROR",
+      { parent: "p2" }
+    ),
+    nativeToolSpan(
+      "p1-ok",
+      "shared",
+      BASE_NS + 40n * MS_NS,
+      BASE_NS + 50n * MS_NS,
+      "OK",
+      { parent: "p1" }
+    ),
+    nativeToolSpan(
+      "p1-3",
+      "shared",
+      BASE_NS + 50n * MS_NS,
+      BASE_NS + 60n * MS_NS,
+      "ERROR",
+      { parent: "p1" }
+    ),
+    nativeToolSpan(
+      "p1-4",
+      "shared",
+      BASE_NS + 60n * MS_NS,
+      BASE_NS + 70n * MS_NS,
+      "ERROR",
+      { parent: "p1" }
+    ),
+  ])
+  const crossGroup = (await run(crossParent)).groups[0]
+  assert.deepEqual(
+    crossGroup.consecutiveFailures?.runs.map((r) => [r.firstRef, r.lastRef]),
+    [
+      [1, 2],
+      [3, 4],
+      [6, 7],
+    ]
+  )
+})
