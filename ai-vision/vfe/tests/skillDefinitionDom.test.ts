@@ -219,6 +219,71 @@ test("Skill current copy stays distinct from an older call after same-name reimp
   }
 })
 
+test("Skill history classifies failures independently of provenance and requires an event reference", async () => {
+  const ui = await definitionFixture()
+  const { SkillDrawer } = ui.load<{
+    SkillDrawer: ComponentType<Record<string, unknown>>
+  }>("labs/skill/SkillDrawer.tsx")
+  const selected: string[] = []
+  const invocation = {
+    name: "docs",
+    derived: true,
+    failedRead: false,
+    status: "error",
+    agentProduct: "Codex",
+    durationMs: 7,
+    traceId: "current",
+    spanId: "invocation",
+  }
+  try {
+    await ui.renderNode(
+      createElement(SkillDrawer, {
+        skillName: "docs",
+        stat: {
+          name: "docs",
+          calls: 1,
+          errors: 1,
+          failedReads: 2,
+          errorRate: 1,
+          sourceAgents: ["Codex"],
+          recentCalls: [
+            {
+              ...invocation,
+              failedRead: true,
+              traceId: "other",
+              spanId: "read",
+            },
+            invocation,
+            { ...invocation, failedRead: true, spanId: "" },
+          ],
+        },
+        currentTraceId: "current",
+        onSelectSpan: (id: string) => selected.push(id),
+        onNavigateToTrace: (trace: string, span: string) =>
+          selected.push(`${trace}/${span}`),
+        onClose() {},
+      })
+    )
+    const history = ui.document.querySelectorAll<HTMLElement>('[role="tab"]')[1]
+    await act(async () => history.focus())
+    const [read, call, missing] = ui.document.querySelectorAll("li")
+    assert.match(read.textContent!, /provenance\.readError/)
+    assert.match(read.textContent!, /provenance\.readDuration/)
+    assert.match(call.textContent!, /provenance\.nodeError/)
+    assert.match(call.textContent!, /provenance\.nodeDuration/)
+    assert.doesNotMatch(call.textContent!, /provenance\.read(Error|Duration)/)
+    for (const row of [read, call]) {
+      assert.match(row.textContent!, /provenance\.inferred/)
+      row.querySelector("button")!.click()
+    }
+    assert.deepEqual(selected, ["other/read", "invocation"])
+    assert.match(missing.textContent!, /drawer\.detailsUnavailable/)
+    assert.equal(missing.querySelector("button, a"), null)
+  } finally {
+    await ui.cleanup()
+  }
+})
+
 test("Skill local definitions do not fabricate repository revisions or import timestamps", async () => {
   const ui = await definitionFixture()
   const { SkillDrawer } = ui.load<{

@@ -6,6 +6,7 @@ import { JSDOM } from "jsdom"
 import { act, createElement, type ComponentType, type ReactNode } from "react"
 import ts from "typescript"
 import { nativeUiHarness, uiElements, uiText } from "./nativeUiHarness.ts"
+import type { StatItem } from "../src/components/labs/shared/LabsStatStrip.tsx"
 import type { SkillConfig } from "../src/labs/skill/types.ts"
 
 const require = createRequire(import.meta.url)
@@ -98,11 +99,13 @@ function pageFixture({
   stats = { data: { skills: [], overview: {} } },
   configs = { data: [] },
   keyword = "",
+  filter = "all",
   scans,
 }: {
   stats?: PageQuery
   configs?: PageQuery
   keyword?: string
+  filter?: string
   scans?: unknown[]
 } = {}) {
   const react = require("react")
@@ -111,7 +114,7 @@ function pageFixture({
     react: {
       ...react,
       useState: (initial: unknown) => [
-        stateIndex++ === 0 ? keyword : initial,
+        [keyword, filter][stateIndex++] ?? initial,
         () => {},
       ],
       useMemo: (callback: () => unknown) => callback(),
@@ -176,6 +179,75 @@ function catalogueResults(tree: unknown) {
   const node = uiElements(tree, "LabsCatalogueResults")[0]!
   return (node.type as (props: typeof node.props) => unknown)(node.props)
 }
+
+test("Skill error filters count each affected Skill once across both failure types", () => {
+  const skills = [
+    { name: "A", calls: 0, errors: 0, failedReads: 2, errorRate: 0 },
+    { name: "B", calls: 4, errors: 1, failedReads: 0, errorRate: 0.25 },
+    { name: "C", calls: 1, errors: 1, failedReads: 1, errorRate: 1 },
+  ]
+  const overview = {
+    skillCount: 3,
+    calls: 5,
+    errors: 2,
+    failedReads: 3,
+    errorRate: 0.4,
+  }
+  const page = (filter: string) =>
+    pageFixture({
+      stats: { data: { skills, overview } },
+      configs: { data: [{ name: "C" }, { name: "imported" }] },
+      filter,
+    })
+  const names = (filter: string) =>
+    uiElements(page(filter), "SkillCard")
+      .map(({ props }) => (props.stat as { name: string }).name)
+      .sort()
+  assert.deepEqual(names("read"), ["A", "C"])
+  assert.deepEqual(names("invocation"), ["B", "C"])
+  assert.deepEqual(names("error"), ["A", "B", "C"])
+
+  const { load } = nativeUiHarness({
+    "@/components/labs/shared/LabsStatStrip": { LabsStatStrip: "strip" },
+    "react-i18next": {
+      useTranslation: () => ({
+        t: (key: string, values?: { count: number }) =>
+          values?.count?.toString() ?? key,
+      }),
+    },
+  })
+  const { SkillOverview } = load<{
+    SkillOverview: (props: Record<string, unknown>) => {
+      props: { items: StatItem[] }
+    }
+  }>("labs/skill/SkillOverview.tsx")
+  const props = uiElements(page("read"), "Overview")[0].props
+  function metrics(input: Record<string, unknown>) {
+    return Object.fromEntries(
+      SkillOverview(input).props.items.map((item) => [
+        item.label.split(".").at(-1),
+        item,
+      ])
+    )
+  }
+  const summary = metrics(props)
+  assert.equal(summary.filterread.value, "3")
+  assert.equal(summary.filterread.hint, "2")
+  assert.equal(summary.filterinvocation.value, "2")
+  assert.equal(summary.filterinvocation.hint, "2")
+  assert.equal(summary.records.value, "5")
+  assert.equal(summary.errorRate.value, "40.0%")
+
+  const missing = metrics({
+    overview: { skillCount: 1, calls: 4, errorRate: null },
+    statByName: new Map([["B", { errors: 1 }]]),
+  })
+  assert.equal(missing.filterread.value, "—")
+  assert.equal(missing.filterread.hint, "labs.skill.overview.affectedUnknown")
+  assert.equal(missing.filterinvocation.value, "1")
+  assert.equal(missing.errorRate.value, "—")
+  assert.equal(missing.errorRate.tone, "default")
+})
 
 test("a failed Skill scan offers retry without asserting an empty result", () => {
   let retries = 0

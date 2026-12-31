@@ -109,11 +109,19 @@ export function SkillDrawer({
   const open = !!skillName
   const provenance = stat ? skillProvenanceCounts(stat) : null
   const failedReads = stat?.failedReads ?? 0
+  const failures = [
+    failedReads > 0 &&
+      t("labs.skill.provenance.failedReads", { count: failedReads }),
+    stat &&
+      stat.errors > 0 &&
+      t("labs.skill.provenance.invocationErrors", { count: stat.errors }),
+  ]
+    .filter(Boolean)
+    .join(" · ")
   // Same four-state health as the MCP server drawer; unknown stays hidden.
-  const health =
-    !stat || stat.calls === 0
-      ? "unknown"
-      : healthFromErrorRate(stat.errorRate, stat.errors)
+  const health = !stat?.calls
+    ? "unknown"
+    : healthFromErrorRate(stat.errorRate, stat.errors)
   // Config actions sit on the tab row; without a config the empty-state
   // import button replaces them.
   const reimportAction = config && !readOnly ? onImport : undefined
@@ -326,11 +334,9 @@ export function SkillDrawer({
                     : null}
                 </p>
               ) : null}
-              {failedReads > 0 ? (
+              {failures ? (
                 <p className="text-xs leading-5 text-[var(--color-error)]">
-                  {t("labs.skill.provenance.failedReads", {
-                    count: failedReads,
-                  })}
+                  {failures}
                 </p>
               ) : null}
               {statState === "idle" ? (
@@ -655,6 +661,12 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 const CALL_LINK_CLASS =
   "shrink-0 rounded-[6px] text-xs leading-5 text-[var(--color-labs)] underline decoration-[var(--color-border-labs)] underline-offset-4 hover:decoration-current focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--color-labs)]"
 
+function usesReadLabels(call: SkillCallRef) {
+  if (call.status === "error") return call.failedRead === true
+  // Preserve the source-specific labels for successful legacy records.
+  return call.status === "ok" && call.failedRead === undefined && call.derived
+}
+
 function RecentCalls({
   calls,
   emptyMessage,
@@ -680,9 +692,13 @@ function RecentCalls({
   }
   return (
     <ul className="flex flex-col divide-y divide-[var(--color-border)] rounded-[12px] border border-[var(--color-border)]">
-      {calls.map((call) => (
+      {calls.map((call, index) => (
         <li
-          key={`${call.traceId}-${call.spanId}`}
+          key={
+            call.traceId && call.spanId
+              ? `${call.traceId}-${call.spanId}`
+              : `unlinked-${index}`
+          }
           className="grid grid-cols-[auto_minmax(0,1fr)] items-start gap-x-3 gap-y-2 px-3 py-2.5 sm:flex sm:flex-wrap"
         >
           <span
@@ -698,7 +714,9 @@ function RecentCalls({
             {t(
               call.status === "unknown"
                 ? "spanContent.statusUnknown"
-                : `labs.skill.provenance.${call.derived ? "read" : "node"}${call.status === "ok" ? "Ok" : "Error"}`
+                : call.status === "error" && call.failedRead === undefined
+                  ? "labs.skill.drawer.callError"
+                  : `labs.skill.provenance.${usesReadLabels(call) ? "read" : "node"}${call.status === "ok" ? "Ok" : "Error"}`
             )}
           </span>
           <div className="flex min-w-0 flex-1 flex-col">
@@ -722,9 +740,11 @@ function RecentCalls({
             <span className="shrink-0 text-xs leading-5 text-[var(--color-text-description)] sm:text-right">
               <span className="block">
                 {t(
-                  call.derived
+                  usesReadLabels(call)
                     ? "labs.skill.provenance.readDuration"
-                    : "labs.skill.provenance.nodeDuration"
+                    : call.status === "error" && call.failedRead === undefined
+                      ? "traceLabels.duration"
+                      : "labs.skill.provenance.nodeDuration"
                 )}
               </span>
               <span className="font-stats text-sm text-[var(--color-text-secondary)]">
@@ -753,7 +773,7 @@ function RecentCalls({
               <div>
                 <dt>Trace ID / Span ID</dt>
                 <dd>
-                  {call.traceId} / {call.spanId}
+                  {call.traceId || "—"} / {call.spanId || "—"}
                 </dd>
               </div>
             </dl>
@@ -770,7 +790,7 @@ function RecentCalls({
 /** Call history exits: in-trace calls locate their span in place, other
  * traces switch the page in place (same-URL link navigation would not
  * remount the detail state), hosts without handlers fall back to a deep
- * link. Pages without any exit render no action. */
+ * link. A partial reference cannot locate the original event. */
 function CallExit({
   call,
   currentTraceId,
@@ -785,6 +805,13 @@ function CallExit({
   traceHref?: (traceId: string, spanId: string, call?: SkillCallRef) => string
 }) {
   const { t } = useTranslation()
+  if (!call.traceId?.trim() || !call.spanId?.trim()) {
+    return (
+      <span className="text-xs leading-5 text-muted-foreground">
+        {t("labs.skill.drawer.detailsUnavailable")}
+      </span>
+    )
+  }
   if (onSelectSpan && call.traceId === currentTraceId) {
     return (
       <button
