@@ -51,7 +51,6 @@ import {
   MIN_INSIGHTS_TRACES,
   parseInsightsSelection,
   type TraceInsightsModel,
-  type TraceInsightsRowChange,
   type TraceInsightsToolRow,
   type TraceInsightsTraceCell,
 } from "./traceInsightsData"
@@ -138,7 +137,9 @@ function renderRowChangeBadges(row: TraceInsightsToolRow, t: TFunction) {
         tone="default"
         className="border border-[var(--color-border-labs)] bg-[var(--color-bg-labs-tag)] text-[var(--color-labs)]"
       >
-        {t("traceInsights.badgeAddedTool")}
+        {row.serviceInBaseline
+          ? t("traceInsights.badgeAddedTool")
+          : t("traceInsights.cellAddedTool")}
       </InsightsTag>
     )
   }
@@ -175,7 +176,7 @@ function renderRowChangeBadges(row: TraceInsightsToolRow, t: TFunction) {
 }
 
 function renderCellDelta(cell: TraceInsightsTraceCell, t: TFunction) {
-  if (!cell.loaded || cell.count === null) {
+  if (!cell.loaded || cell.count === null || cell.change === "unavailable") {
     return (
       <span className="text-xs text-[var(--color-text-description)]">
         {t("traceInsights.traceUnavailable")}
@@ -243,12 +244,6 @@ function renderCellDelta(cell: TraceInsightsTraceCell, t: TFunction) {
           {t("traceInsights.cellNotCalled")}
         </span>
       )
-    case "unavailable":
-      return (
-        <span className="text-xs text-[var(--color-text-description)]">
-          {t("traceInsights.traceUnavailable")}
-        </span>
-      )
   }
 }
 
@@ -261,10 +256,6 @@ function matchesRowFilter(
   if (filter === "added_service") return row.change === "added_service"
   if (filter === "extra_calls") return row.extraCallTraceIds.length > 0
   return row.missingTraceIds.length > 0
-}
-
-function isChangedRow(change: TraceInsightsRowChange): boolean {
-  return change !== "unchanged"
 }
 
 export interface TraceInsightsViewProps {
@@ -367,7 +358,8 @@ export function TraceInsightsView({
     model.status === "ready"
       ? {
           all: model.rows.length,
-          changed: model.rows.filter((row) => isChangedRow(row.change)).length,
+          changed: model.rows.filter((row) => row.change !== "unchanged")
+            .length,
           added_service: model.rows.filter(
             (row) => row.change === "added_service"
           ).length,
@@ -1031,7 +1023,7 @@ export function TraceInsightsPage() {
   const { from, to } = criteria.window
 
   const { currentSpace } = useSpace()
-  const { currentAgent } = useAgent()
+  const { currentAgent, loading: agentLoading } = useAgent()
   const spaceId = currentSpace?.id ?? ""
   const agentProduct = currentAgent?.agent_product ?? ""
   const agentUuid = currentAgent?.uuid ?? null
@@ -1083,7 +1075,7 @@ export function TraceInsightsPage() {
         }
         return resp.data as NativeTraceDetailResponse
       },
-      enabled: !!spaceId && !!traceId && selection.isValid,
+      enabled: !!spaceId && !agentLoading && !!traceId && selection.isValid,
       staleTime: Infinity,
       refetchOnWindowFocus: false,
       refetchOnMount: false,
@@ -1093,7 +1085,9 @@ export function TraceInsightsPage() {
 
   const initialLoading =
     selection.isValid &&
-    ((!!spaceId && configsQuery.isPending) ||
+    !!spaceId &&
+    (agentLoading ||
+      configsQuery.isPending ||
       traceQueries.some((query) => query.isPending))
 
   const isRetryingFailed = traceQueries.some(
@@ -1169,6 +1163,14 @@ export function TraceInsightsPage() {
         </Button>
       </div>
       <TraceInsightsView
+        key={JSON.stringify([
+          spaceId,
+          agentProduct,
+          agentUuid,
+          selection.traceIds,
+          isCustom ? [from, to] : timeRange,
+          criteria.refreshTick,
+        ])}
         model={model}
         loading={initialLoading}
         invalidSelection={!selection.isValid}

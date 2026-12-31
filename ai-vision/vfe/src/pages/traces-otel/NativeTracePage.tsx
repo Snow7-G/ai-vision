@@ -99,6 +99,10 @@ import {
 } from "@/agents/traces/TraceSearchBar"
 import { TraceRowDensityToggle } from "@/pages/traces-lf/TraceRowDensityToggle"
 import type { TraceRowDensity } from "@/pages/traces-lf/TraceRowDensityToggle"
+import {
+  MAX_INSIGHTS_TRACES,
+  MIN_INSIGHTS_TRACES,
+} from "@/pages/traces-otel/traceInsightsData"
 
 type TraceViewMode = "trace" | "session"
 type SortField = "timestamp" | "total_tokens" | "duration_ms"
@@ -2840,9 +2844,13 @@ export default function NativeTracePage({
               size="sm"
               variant="outline"
               className="border-[var(--color-border-labs)] bg-[var(--color-bg-labs)] text-[var(--color-labs)] hover:bg-[var(--color-bg-labs-tag)] hover:text-[var(--color-labs)] focus-visible:ring-[var(--color-border-labs)] dark:hover:bg-[var(--color-bg-labs-tag)]"
-              disabled={checkedIds.length < 3 || checkedIds.length > 5}
+              disabled={
+                checkedIds.length < MIN_INSIGHTS_TRACES ||
+                checkedIds.length > MAX_INSIGHTS_TRACES
+              }
               title={
-                checkedIds.length < 3 || checkedIds.length > 5
+                checkedIds.length < MIN_INSIGHTS_TRACES ||
+                checkedIds.length > MAX_INSIGHTS_TRACES
                   ? t("traceInsights.needThreeToFiveTraces")
                   : undefined
               }

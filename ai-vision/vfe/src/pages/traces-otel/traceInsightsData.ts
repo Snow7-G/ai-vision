@@ -70,7 +70,6 @@ export interface TraceInsightsSpanRef {
   durationMs: number | null
   offsetMs: number | null
   argsSummary: string
-  group: "mcp" | "memory"
 }
 
 export type TraceInsightsCellChange =
@@ -121,28 +120,14 @@ export interface TraceInsightsToolRow {
   spans: TraceInsightsSpanRef[]
 }
 
-export interface TraceInsightsServiceSummary {
-  key: string
-  serviceId: string | null
-  inBaseline: boolean
-  baselineCalls: number
-  totalCalls: number
-  tracesWithCalls: number
-  toolCount: number
-  tools: TraceInsightsToolRow[]
-}
-
 export interface TraceInsightsTraceSummary {
   traceId: string
   status: "loaded" | "failed"
   isBaseline: boolean
   task: string | null
-  model: string | null
   wallMs: number | null
-  startedAt: string | null
   dependencyCallCount: number | null
   serviceCount: number | null
-  services: string[]
 }
 
 export interface TraceInsightsCoverage {
@@ -173,13 +158,11 @@ export type TraceInsightsModel =
       baselineTraceId: string
       orderedTraceIds: string[]
       traces: TraceInsightsTraceSummary[]
-      services: TraceInsightsServiceSummary[]
       rows: TraceInsightsToolRow[]
       totals: {
         totalCalls: number
         serviceCount: number
         newServiceCount: number
-        toolPathCount: number
         extraCallToolCount: number
         missingToolCount: number
       }
@@ -219,7 +202,6 @@ function projectMcpDependencyCall(
       durationMs: call.durationMs,
       offsetMs: call.offsetMs,
       argsSummary: call.argsSummary,
-      group: call.group,
     },
   }
 }
@@ -343,32 +325,24 @@ export function buildTraceInsightsModel({
         status: "failed",
         isBaseline: traceId === effectiveBaseline,
         task: null,
-        model: null,
         wallMs: null,
-        startedAt: null,
         dependencyCallCount: null,
         serviceCount: null,
-        services: [],
       }
     }
-    const services = [
-      ...new Set(
-        calls
-          .map((item) => item.serviceId)
-          .filter((service): service is string => service !== null)
-      ),
-    ].sort(compareOrdinal)
+    const serviceIds = new Set(
+      calls
+        .map((item) => item.serviceId)
+        .filter((service): service is string => service !== null)
+    )
     return {
       traceId,
       status: "loaded",
       isBaseline: traceId === effectiveBaseline,
       task: side.task,
-      model: side.model,
       wallMs: side.wallMs,
-      startedAt: side.startedAt,
       dependencyCallCount: calls.length,
-      serviceCount: services.length,
-      services,
+      serviceCount: serviceIds.size,
     }
   })
 
@@ -536,66 +510,20 @@ export function buildTraceInsightsModel({
     return compareOrdinal(left.key, right.key)
   })
 
-  // Group rows into deterministic service summaries.
-  const serviceMap = new Map<string, TraceInsightsToolRow[]>()
-  for (const row of rows) {
-    const serviceKey = row.serviceId ?? ""
-    const group = serviceMap.get(serviceKey)
-    if (group) group.push(row)
-    else serviceMap.set(serviceKey, [row])
-  }
-
-  const services: TraceInsightsServiceSummary[] = [...serviceMap.entries()]
-    .map(([key, tools]) => {
-      const serviceId = key || null
-      const tracesCallingService = new Set<string>()
-      let totalCalls = 0
-      let baselineCalls = 0
-      for (const tool of tools) {
-        totalCalls += tool.totalCalls
-        baselineCalls += tool.baselineCalls
-        for (const traceId of loadedTraceIds) {
-          if ((tool.cells[traceId]?.count ?? 0) > 0) {
-            tracesCallingService.add(traceId)
-          }
-        }
-      }
-      return {
-        key,
-        serviceId,
-        inBaseline:
-          serviceId !== null && (baselineServiceCalls.get(serviceId) ?? 0) > 0,
-        baselineCalls,
-        totalCalls,
-        tracesWithCalls: tracesCallingService.size,
-        toolCount: tools.length,
-        tools,
-      }
-    })
-    .sort((left, right) => {
-      // Unattributed service bucket stays after named services.
-      if ((left.serviceId === null) !== (right.serviceId === null)) {
-        return left.serviceId === null ? 1 : -1
-      }
-      if (left.totalCalls !== right.totalCalls) {
-        return right.totalCalls - left.totalCalls
-      }
-      return compareOrdinal(left.key, right.key)
-    })
-
   let totalCalls = 0
   let extraCallToolCount = 0
   let missingToolCount = 0
+  const namedServices = new Set<string>()
+  const newServices = new Set<string>()
   for (const row of rows) {
     totalCalls += row.totalCalls
     if (row.extraCallTraceIds.length > 0) extraCallToolCount += 1
     if (row.missingTraceIds.length > 0) missingToolCount += 1
+    if (row.serviceId !== null) {
+      namedServices.add(row.serviceId)
+      if (!row.serviceInBaseline) newServices.add(row.serviceId)
+    }
   }
-
-  const namedServices = services.filter((service) => service.serviceId !== null)
-  const newServiceCount = namedServices.filter(
-    (service) => !service.inBaseline
-  ).length
 
   return {
     status: "ready",
@@ -603,13 +531,11 @@ export function buildTraceInsightsModel({
     baselineTraceId: effectiveBaseline,
     orderedTraceIds,
     traces,
-    services,
     rows,
     totals: {
       totalCalls,
-      serviceCount: namedServices.length,
-      newServiceCount,
-      toolPathCount: rows.length,
+      serviceCount: namedServices.size,
+      newServiceCount: newServices.size,
       extraCallToolCount,
       missingToolCount,
     },
