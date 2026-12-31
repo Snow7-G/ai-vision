@@ -124,6 +124,7 @@ const MARKET_LOGO_IMAGE_CLASS = "size-full object-contain p-0.5"
 type AccessTab = "fleet" | "market"
 
 const ACCESS_TAB_QUERY_KEY = "tab"
+const ACCESS_SETUP_QUERY_KEY = "setup"
 const DEFAULT_ACCESS_TAB: AccessTab = "fleet"
 const AGENT_TEAM_SPACE_REMOVAL_RESTRICTED_CODE = 1010
 const AGENT_ALREADY_REMOVED_CODE = 1011
@@ -808,6 +809,85 @@ function AgentFleetContent({
   )
 }
 
+function buildMarketModalAgent(
+  agentType: AgentTypeData,
+  connectedAgentMap: Map<string, number>,
+  connectedAgentUuidMap: Map<string, string>,
+  disabledAgentMap: Map<string, string>
+): ModalAgent {
+  const status = connectedAgentMap.get(agentType.agent_product)
+  const disabledAgentUuid = disabledAgentMap.get(agentType.agent_product)
+  return {
+    name: resolveAgentDisplayName(agentType.agent_product, [agentType]),
+    product: agentType.agent_product,
+    setupMode: agentType.setup_mode || "AUTO",
+    status: disabledAgentUuid
+      ? "disabled"
+      : status === 1
+        ? "connected"
+        : status === 2
+          ? "pending"
+          : "available",
+    desc: agentType.description,
+    cliCommand: agentType.cli_command || undefined,
+    disabledAgentUuid,
+    agentUuid: connectedAgentUuidMap.get(agentType.agent_product),
+    configGuide: agentType.config_guide || undefined,
+    capabilities: agentType.capabilities,
+    fromMarket: true,
+  }
+}
+
+function resolveSetupModalAgent(
+  setupProduct: string | null,
+  agentTypes: AgentTypeData[],
+  connectedAgentMap: Map<string, number>,
+  connectedAgentUuidMap: Map<string, string>,
+  disabledAgentMap: Map<string, string>,
+  t: TFunction
+): ModalAgent | null {
+  if (!setupProduct) return null
+  const target = agentTypes.find(
+    (agent) => agent.agent_product === setupProduct
+  )
+  if (!target) return null
+  const family = marketPilotFamily(target)
+  const familyMembers = agentTypes.filter(
+    (agent) => marketPilotFamily(agent) === family
+  )
+  const primaryType =
+    familyMembers.find((member) => member.agent_product === family) ?? target
+  const variants =
+    familyMembers.length > 1
+      ? [
+          primaryType,
+          ...familyMembers.filter((member) => member !== primaryType),
+        ]
+      : undefined
+  const familyTitle =
+    Boolean(variants) && pilotFamilyTitles.get(primaryType.agent_product)
+  const displayName = familyTitle
+    ? t(`pilotOnboarding.family.${familyTitle}`)
+    : variants && primaryType.agent_product === "Qoder"
+      ? "Qoder"
+      : resolveAgentDisplayName(primaryType.agent_product, [primaryType])
+  const primary = buildMarketModalAgent(
+    primaryType,
+    connectedAgentMap,
+    connectedAgentUuidMap,
+    disabledAgentMap
+  )
+  const pilotVariants = variants?.map((variant) =>
+    buildMarketModalAgent(
+      variant,
+      connectedAgentMap,
+      connectedAgentUuidMap,
+      disabledAgentMap
+    )
+  )
+  return { ...primary, name: displayName, pilotVariants }
+}
+
 // ── Agent Market Content ──
 
 const variantPlatforms = (agent: ModalAgent) =>
@@ -1004,29 +1084,13 @@ function AgentMarketContent({
       gradientCss: getMarketTheme(integration.product, index).gradientCss,
     })
 
-  const marketGuide = (agentType: AgentTypeData): ModalAgent => {
-    const status = connectedAgentMap.get(agentType.agent_product)
-    const disabledAgentUuid = disabledAgentMap.get(agentType.agent_product)
-    return {
-      name: resolveAgentDisplayName(agentType.agent_product, [agentType]),
-      product: agentType.agent_product,
-      setupMode: agentType.setup_mode || "AUTO",
-      status: disabledAgentUuid
-        ? "disabled"
-        : status === 1
-          ? "connected"
-          : status === 2
-            ? "pending"
-            : "available",
-      desc: agentType.description,
-      cliCommand: agentType.cli_command || undefined,
-      disabledAgentUuid,
-      agentUuid: connectedAgentUuidMap.get(agentType.agent_product),
-      configGuide: agentType.config_guide || undefined,
-      capabilities: agentType.capabilities,
-      fromMarket: true,
-    }
-  }
+  const marketGuide = (agentType: AgentTypeData): ModalAgent =>
+    buildMarketModalAgent(
+      agentType,
+      connectedAgentMap,
+      connectedAgentUuidMap,
+      disabledAgentMap
+    )
 
   const renderMarketCard = (
     agentType: AgentTypeData,
@@ -2134,6 +2198,7 @@ function SpaceAgentsPage() {
   } = useAgent()
   const [searchParams, setSearchParams] = useSearchParams()
   const tabFromUrl = searchParams.get(ACCESS_TAB_QUERY_KEY)
+  const setupFromUrl = searchParams.get(ACCESS_SETUP_QUERY_KEY)
   const activeTab: AccessTab = isAccessTab(tabFromUrl)
     ? tabFromUrl
     : DEFAULT_ACCESS_TAB
@@ -2142,6 +2207,7 @@ function SpaceAgentsPage() {
       setSearchParams(
         (prev) => {
           const next = new URLSearchParams(prev)
+          next.delete(ACCESS_SETUP_QUERY_KEY)
           if (nextTab === DEFAULT_ACCESS_TAB) {
             next.delete(ACCESS_TAB_QUERY_KEY)
           } else {
@@ -2160,6 +2226,19 @@ function SpaceAgentsPage() {
     guideTrigger.current = trigger
     setModalAgent(agent)
   }
+  const closeModal = useCallback(() => {
+    setModalAgent(null)
+    if (searchParams.has(ACCESS_SETUP_QUERY_KEY)) {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev)
+          next.delete(ACCESS_SETUP_QUERY_KEY)
+          return next
+        },
+        { replace: true }
+      )
+    }
+  }, [searchParams, setSearchParams])
 
   const agents: FleetAgent[] = contextAgents.map((a) => ({
     id: a.id ?? 0,
@@ -2221,6 +2300,19 @@ function SpaceAgentsPage() {
     }
   }, [activeTab, agentContextLoading, hasPendingAgents, refreshAgents])
 
+  const setupModalAgent =
+    !modalAgent && activeTab === "market" && !agentTypesLoading
+      ? resolveSetupModalAgent(
+          setupFromUrl,
+          agentTypes,
+          connectedAgentMap,
+          connectedAgentUuidMap,
+          disabledAgentMap,
+          t
+        )
+      : null
+  const activeModalAgent = modalAgent ?? setupModalAgent
+
   const tabs: { key: AccessTab; label: string }[] = [
     { key: "fleet", label: t("agentAccess.fleetTab") },
     { key: "market", label: t("agentAccess.marketTab") },
@@ -2280,10 +2372,10 @@ function SpaceAgentsPage() {
         )}
 
         {/* Onboarding guide dialog */}
-        {modalAgent && (
+        {activeModalAgent && (
           <OnboardingDialog
-            modalAgent={modalAgent}
-            onClose={() => setModalAgent(null)}
+            modalAgent={activeModalAgent}
+            onClose={closeModal}
             onReturnFocus={() => guideTrigger.current?.focus()}
             onRefresh={handleRefresh}
           />

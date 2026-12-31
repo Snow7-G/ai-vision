@@ -838,6 +838,40 @@ export function guideFixture(
             ],
           },
         },
+        {
+          agent_product: "Codex",
+          agent_name: "Codex",
+          display_name: "Codex",
+          display_scope: "ALL",
+          category: "CUSTOM",
+          description: "Codex",
+          icon: null,
+          capabilities: { supports_trace: true },
+          setup_mode: "CLI",
+          config_guide: {
+            schema: "v2",
+            plugin_key: "codex",
+            pilot: {
+              agent_id: "codex",
+              platforms: ["macos", "linux", "windows"],
+            },
+            sections: [],
+          },
+        },
+      ],
+    })
+  }
+  if (path === "/api/v1/pilot-support") {
+    return ok({
+      updated_at: null,
+      rows: [
+        {
+          id: "codex",
+          client: "Codex",
+          darwin: "supported",
+          linux: "supported",
+          win32: "supported",
+        },
       ],
     })
   }
