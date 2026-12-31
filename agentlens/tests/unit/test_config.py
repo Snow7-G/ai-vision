@@ -55,6 +55,12 @@ def test_intervals_have_sensible_defaults(monkeypatch):
     assert s.task_cleanup_batch_size == 1000
     assert s.master_execute_concurrency == 10
     assert s.worker_execute_concurrency == 10
+    assert s.judge_connection_initial_concurrency == 4
+    assert s.judge_connection_max_concurrency == 8
+    assert s.judge_connection_max_queue_size == 32
+    assert s.judge_connection_max_queue_wait_sec == 30.0
+    assert s.judge_connection_max_cooldown_sec == 60.0
+    assert s.judge_connection_ramp_up_successes == 2
     assert s.custom_rule_worker_pool_size == 3
     assert s.exec_timeout == 5.0
     assert s.log_retention_days == 7

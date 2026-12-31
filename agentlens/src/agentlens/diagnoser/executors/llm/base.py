@@ -17,7 +17,12 @@ from agentlens.diagnoser.base import (
 from agentlens.domain.diagnosis_record import DiagnosisResult, Execution, Metric
 from agentlens.domain.llm_options import llm_runtime_options
 from agentlens.domain.metric_definition import MetricDefinition, metric_definitions
-from agentlens.infra.llm_judge import JudgeUnavailable, LLMJudge
+from agentlens.infra.llm_judge import (
+    JudgeConnectionCoordinator,
+    JudgeUnavailable,
+    LLMJudge,
+    connection_key_for,
+)
 from agentlens.infra.llm_judge.attempts import AttemptAuditError, AttemptHooks, AttemptRefused
 from agentlens.service.datasource.projection import Projection
 from agentlens.service.datasource.projection.expressions import (
@@ -113,7 +118,12 @@ def _valid_attribution_text(value: Any) -> bool:
     return True
 
 
-def _build_judge(spec: dict[str, Any]) -> LLMJudge:
+def _build_judge(
+    spec: dict[str, Any],
+    *,
+    coordinator: JudgeConnectionCoordinator | None = None,
+    connection_key: str | None = None,
+) -> LLMJudge:
     model = spec.get("model") or {}
     base_url = model.get("endpoint")
     api_key = str(model.get("api_key") or "")
@@ -134,6 +144,16 @@ def _build_judge(spec: dict[str, Any]) -> LLMJudge:
         raise JudgeUnavailable(f"LLM spec.{exc}") from exc
     if "request_timeout_sec" in runtime_options:
         runtime_options["timeout"] = runtime_options.pop("request_timeout_sec")
+    extra_kwargs: dict[str, Any] = {}
+    if coordinator is not None:
+        extra_kwargs["coordinator"] = coordinator
+        extra_kwargs["connection_key"] = connection_key or connection_key_for(
+            base_url,
+            model_id,
+            connection_uuid=spec.get("model_connection_uuid"),
+        )
+    elif connection_key is not None:
+        extra_kwargs["connection_key"] = connection_key
     return LLMJudge(
         base_url,
         api_key,
@@ -141,6 +161,7 @@ def _build_judge(spec: dict[str, Any]) -> LLMJudge:
         enable_thinking=enable_thinking,
         temperature=float(temperature),
         **runtime_options,
+        **extra_kwargs,
     )
 
 
@@ -212,14 +233,42 @@ def judge_prepared_input(
 class LlmMetricExecutor(Executor):
     """One Judge call parsed into the shared Metric protocol."""
 
-    def __init__(self, spec: dict[str, Any], *, judge: LLMJudge | None = None) -> None:
+    def __init__(
+        self,
+        spec: dict[str, Any],
+        *,
+        judge: LLMJudge | None = None,
+        coordinator: JudgeConnectionCoordinator | None = None,
+        connection_key: str | None = None,
+    ) -> None:
         super().__init__(spec)
         self._judge: LLMJudge | None = judge
+        self._coordinator: JudgeConnectionCoordinator | None = coordinator
+        self._connection_key: str | None = connection_key
         self.attempt_hooks_for: Callable[[str], AttemptHooks] | None = None
+
+    def configure_coordinator(
+        self,
+        coordinator: JudgeConnectionCoordinator | None,
+        connection_key: str | None = None,
+    ) -> None:
+        self._coordinator = coordinator
+        self._connection_key = connection_key
+        if self._judge is not None:
+            self._judge._coordinator = coordinator
+            if connection_key is not None:
+                self._judge.connection_key = connection_key
 
     def _judge_client(self) -> LLMJudge:
         if self._judge is None:
-            self._judge = _build_judge(self.spec)
+            if self._coordinator is None and self._connection_key is None:
+                self._judge = _build_judge(self.spec)
+            else:
+                self._judge = _build_judge(
+                    self.spec,
+                    coordinator=self._coordinator,
+                    connection_key=self._connection_key,
+                )
         return self._judge
 
     def close(self) -> None:
