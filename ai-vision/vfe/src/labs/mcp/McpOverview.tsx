@@ -99,6 +99,7 @@ export function McpOverview({
           <ol>
             {rows.map(({ serverId, errors }) => {
               const share = errors / total
+              const tenths = Math.round((errors * 1000) / total)
               const isOther = serverId === null
               const Row = isOther ? "div" : "button"
               return (
@@ -135,7 +136,7 @@ export function McpOverview({
                       {errors}/{total}
                     </span>{" "}
                     <span className="text-right font-medium">
-                      {formatPercent(share)}
+                      {formatPercent(tenths / 1000)}
                     </span>
                   </Row>
                 </li>

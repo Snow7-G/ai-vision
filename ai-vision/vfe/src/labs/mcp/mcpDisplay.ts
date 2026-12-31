@@ -77,9 +77,10 @@ export function rankMcpFailures(servers: McpServer[], reportedTotal?: number) {
     ranked.push({ serverId, errors })
     known += errors
   }
-  ranked.sort(
-    (a, b) => b.errors - a.errors || a.serverId.localeCompare(b.serverId)
-  )
+  ranked.sort((a, b) => {
+    if (a.errors !== b.errors) return b.errors - a.errors
+    return a.serverId < b.serverId ? -1 : a.serverId > b.serverId ? 1 : 0
+  })
   const rows: { serverId: string | null; errors: number }[] = ranked.slice(0, 3)
   const other = ranked.slice(3).reduce((sum, row) => sum + row.errors, 0)
   if (other) rows.push({ serverId: null, errors: other })

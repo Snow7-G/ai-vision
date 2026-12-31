@@ -347,6 +347,81 @@ test("MCP failure ranking follows the time window and opens the failed tool in t
   }
 })
 
+test("MCP failure ranking breaks Unicode ties consistently and rounds half-tenths up", async () => {
+  const ui = await failureFixture()
+  const scan = failureScan({
+    A: [27, 27],
+    B: [23, 23],
+    "Cafe\u0301": [15, 15],
+    "Caf\u00e9": [15, 15],
+  })
+  ui.setResponder(async (path) => (path.includes("/observations?") ? scan : []))
+  try {
+    await ui.renderPage()
+    const original = ui.rows()
+    scan.servers.reverse()
+    await ui.refresh()
+    assert.deepEqual(ui.rows(), original)
+    assert.deepEqual(original, [
+      "A 27/80 33.8%",
+      "B 23/80 28.8%",
+      "Cafe\u0301 15/80 18.8%",
+      "Other 15/80 18.8%",
+    ])
+  } finally {
+    await ui.cleanup()
+  }
+})
+
+test("MCP unlinked error details stay with their call when the sort reverses", async () => {
+  const ui = await fixture("/trace?spaceId=space-a")
+  const { McpServerDrawer } = ui.load<{
+    McpServerDrawer: ComponentType<Record<string, unknown>>
+  }>("labs/mcp/McpServerDrawer.tsx")
+  const recentCalls = ["earlier", "later"].map((lastError, index) => ({
+    toolName: "search",
+    agentProduct: "ClaudeCode",
+    status: "error",
+    timestamp: `2026-12-01T00:00:0${index}Z`,
+    lastError,
+  }))
+  try {
+    await ui.render(
+      createElement(McpServerDrawer, {
+        serverId: "A",
+        initialTab: "calls",
+        detail: {
+          ...failureScan({ A: [2, 2] }).servers[0],
+          health: "failing",
+          tools: [],
+          recentCalls,
+        },
+        onClose() {},
+        onImport() {},
+        onDeleteConfig() {},
+      })
+    )
+    const list = ui.document.querySelector('[role="dialog"] ul')!
+    const expandedError = () =>
+      list.querySelector("details[open] p")?.textContent
+    await ui.click(list.querySelector("summary"))
+    assert.equal(expandedError(), "later")
+    const sort = ui.document.querySelector<HTMLSelectElement>(
+      'select[aria-label="labs.mcp.topic.sortLabel"]'
+    )!
+    await act(async () => {
+      sort.value = "oldest"
+      sort.dispatchEvent(
+        new ui.document.defaultView!.Event("change", { bubbles: true })
+      )
+    })
+    assert.equal(list.querySelector("details p")?.textContent, "earlier")
+    assert.equal(expandedError(), "later")
+  } finally {
+    await ui.cleanup()
+  }
+})
+
 test("MCP failure ranking drops a real __other__ server and the aggregate on refresh", async () => {
   const ui = await failureFixture()
   let scan = failureScan({ __other__: [8, 8], B: [3, 3], C: [2, 2], D: [1, 1] })
