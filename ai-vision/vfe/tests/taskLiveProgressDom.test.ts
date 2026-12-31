@@ -10,11 +10,14 @@ import React, { act, createElement } from "react"
 import ts from "typescript"
 
 import {
+  TASK_LIVE_POLL_INTERVAL_MS,
   acceptTaskUpdate,
   formatProgressDurationMs,
   formatThroughputRate,
+  isPermanentPollError,
   isProgressStale,
   progressPercent,
+  resolveTaskPollInterval,
   sanitizeTaskProgress,
 } from "../src/components/diagnose/taskProgress.ts"
 import type {
@@ -244,15 +247,22 @@ test("acceptTaskUpdate rejects stale attempts, lower sequences, and terminal reg
   assert.equal(mismatched.progress, null)
 })
 
-test("isProgressStale and formatting helpers handle active, stale, and terminal states", () => {
-  const running = sampleTask()
-  const freshNow = Date.parse("2026-12-01T01:00:20.000Z")
-  const staleNow = Date.parse("2026-12-01T01:02:00.000Z")
+test("isProgressStale trusts server-derived stale flag without client clock skew false positives", () => {
+  const runningFreshServer = sampleTask({
+    progress: sampleProgress({
+      // Even if updated_at looks hours old to a skewed client clock, server stale=false wins.
+      updated_at: "2020-01-01T00:00:00.000Z",
+      stale: false,
+    }),
+  })
+  const runningStaleServer = sampleTask({
+    progress: sampleProgress({ stale: true }),
+  })
 
-  assert.equal(isProgressStale(running, freshNow), false)
-  assert.equal(isProgressStale(running, staleNow), true)
+  assert.equal(isProgressStale(runningFreshServer), false)
+  assert.equal(isProgressStale(runningStaleServer), true)
   assert.equal(
-    isProgressStale({ ...running, status: "succeeded" }, staleNow),
+    isProgressStale({ ...runningStaleServer, status: "succeeded" }),
     false
   )
   assert.equal(progressPercent(40, 100), 40)
@@ -262,6 +272,55 @@ test("isProgressStale and formatting helpers handle active, stale, and terminal 
   assert.equal(formatProgressDurationMs(125_000), "2m 5s")
   assert.equal(formatThroughputRate(3.25), "3.25")
   assert.equal(formatThroughputRate(125.4), "125")
+})
+
+test("resolveTaskPollInterval stops on permanent 4xx/auth errors and prefers guarded acceptedTask over stale responses", () => {
+  const authRedirectErr = Object.assign(new Error("Authentication failed"), {
+    name: "ApiAuthRedirectError",
+  })
+  const err401 = Object.assign(new Error("Unauthorized"), { statusCode: 401 })
+  const err403 = Object.assign(new Error("Forbidden"), { statusCode: 403 })
+  const err404 = Object.assign(new Error("Not Found"), { statusCode: 404 })
+  const err429 = Object.assign(new Error("Rate limited"), { statusCode: 429 })
+  const err503 = Object.assign(new Error("Unavailable"), { statusCode: 503 })
+  const bizForbidden = Object.assign(new Error("Forbidden"), {
+    name: "ApiBusinessError",
+    code: 3002,
+  })
+
+  assert.equal(isPermanentPollError(authRedirectErr), true)
+  assert.equal(isPermanentPollError(err401), true)
+  assert.equal(isPermanentPollError(err403), true)
+  assert.equal(isPermanentPollError(err404), true)
+  assert.equal(isPermanentPollError(bizForbidden), true)
+  assert.equal(isPermanentPollError(err429), false)
+  assert.equal(isPermanentPollError(err503), false)
+
+  const running = sampleTask({ status: "running", attempt: 2 })
+  const terminal = sampleTask({
+    status: "succeeded",
+    attempt: 2,
+    finished_at: "2026-12-01T01:00:10.000Z",
+  })
+  const staleRunning = sampleTask({ status: "running", attempt: 1 })
+
+  // Transient 503 keeps polling while task is active.
+  assert.equal(
+    resolveTaskPollInterval(running.uuid, running, running, err503),
+    TASK_LIVE_POLL_INTERVAL_MS
+  )
+  // Permanent 401/403/404 and auth redirects immediately halt polling.
+  for (const permanentError of [authRedirectErr, err401, err403, err404]) {
+    assert.equal(
+      resolveTaskPollInterval(running.uuid, running, running, permanentError),
+      false
+    )
+  }
+  // Once acceptedTask reached terminal status, a stale running queryData cannot restart polling.
+  assert.equal(
+    resolveTaskPollInterval(terminal.uuid, terminal, staleRunning, null),
+    false
+  )
 })
 
 function loadProgressSection(locale: string) {
@@ -413,6 +472,14 @@ test("TaskLiveProgressSection renders samples vs checks, wall vs work, bottlenec
       assert.ok(
         !text.includes("diagnose.job.progress."),
         `${locale}: leaked raw i18n key`
+      )
+      const evalRows = Array.from(
+        container.querySelectorAll("[data-evaluator-row]")
+      ).map((row) => row.getAttribute("data-evaluator-row"))
+      assert.deepEqual(
+        evalRows,
+        ["dg-llm-slow", "dg-llm-fast", "dg-rule"],
+        `${locale}: slowest evaluator must sort to top`
       )
       const retryButton = container.querySelector("button")
       assert.ok(retryButton, `${locale}: missing retry button`)

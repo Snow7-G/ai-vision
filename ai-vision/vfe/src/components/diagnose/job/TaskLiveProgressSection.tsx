@@ -18,20 +18,18 @@ interface TaskLiveProgressSectionProps {
   task: TaskDTO
   reconnecting?: boolean
   onRetry?: () => void
-  nowMs?: number
 }
 
 export function TaskLiveProgressSection({
   task,
   reconnecting = false,
   onRetry,
-  nowMs,
 }: TaskLiveProgressSectionProps) {
   const { t, i18n } = useTranslation()
   const progress = task.progress
   if (!progress) return null
 
-  const stale = isProgressStale(task, nowMs)
+  const stale = isProgressStale(task)
   const isRunning = task.status === "running"
   const samplePct = progressPercent(
     progress.samples.completed,
@@ -424,6 +422,9 @@ function EvaluatorTimingTable({ progress }: { progress: TaskProgressDTO }) {
     progress.bottleneck?.kind === "evaluator"
       ? progress.bottleneck.diagnoser_uuid
       : null
+  const sortedEvaluators = [...progress.evaluators].sort(
+    (a, b) => b.cumulative_ms - a.cumulative_ms || b.max_ms - a.max_ms
+  )
   return (
     <div className="space-y-1.5">
       <h4 className="text-xs font-medium text-foreground">
@@ -454,7 +455,7 @@ function EvaluatorTimingTable({ progress }: { progress: TaskProgressDTO }) {
             </tr>
           </thead>
           <tbody>
-            {progress.evaluators.map((evaluator) => {
+            {sortedEvaluators.map((evaluator) => {
               const isSlowest = slowestUuid === evaluator.diagnoser_uuid
               return (
                 <tr

@@ -1226,8 +1226,8 @@ class Runner:
             if evaluate_target_ids and progress is not None:
                 progress.set_phase("hydrating_traces")
                 progress.set_samples_in_progress(len(evaluate_target_ids))
-                self._publish_progress(task.uuid)
                 hydrate_stage_t0 = progress.start_stage("trace_retrieval")
+                self._publish_progress(task.uuid)
             else:
                 hydrate_stage_t0 = None
             for hydrate_idx in range(0, len(evaluate_target_ids), batch_size):

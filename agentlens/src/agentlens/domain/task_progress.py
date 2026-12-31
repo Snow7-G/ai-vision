@@ -75,9 +75,14 @@ class _EvaluatorAcc:
     completed: int = 0
     skipped: int = 0
     failed: int = 0
+    timed_count: int = 0
     cumulative_ms: float = 0.0
     max_ms: float = 0.0
     active_starts: dict[int, float] = field(default_factory=dict)
+
+
+def _local_now() -> datetime:
+    return datetime.now().astimezone()
 
 
 class TaskProgressTracker:
@@ -90,7 +95,7 @@ class TaskProgressTracker:
         min_persist_interval_sec: float = DEFAULT_PROGRESS_UPDATE_INTERVAL_SEC,
         throughput_window_sec: float = DEFAULT_THROUGHPUT_WINDOW_SEC,
         mono_clock: Callable[[], float] = time.monotonic,
-        wall_clock: Callable[[], datetime] = datetime.now,
+        wall_clock: Callable[[], datetime] = _local_now,
     ) -> None:
         if attempt < 1:
             raise ValueError("task progress attempt must be >= 1")
@@ -225,8 +230,6 @@ class TaskProgressTracker:
         )
         if outcome == "evaluated":
             self._checks_evaluated += 1
-            if evaluator is not None:
-                evaluator.completed += 1
         elif outcome == "skipped":
             self._checks_skipped += 1
             if evaluator is not None:
@@ -234,9 +237,10 @@ class TaskProgressTracker:
         else:
             self._checks_failed += 1
             if evaluator is not None:
-                evaluator.completed += 1
                 evaluator.failed += 1
         if evaluator is not None:
+            evaluator.completed += 1
+            evaluator.timed_count += 1
             evaluator.cumulative_ms += measured_ms
             if measured_ms > evaluator.max_ms:
                 evaluator.max_ms = measured_ms
@@ -253,8 +257,6 @@ class TaskProgressTracker:
         evaluator = self._evaluators.get(diagnoser_uuid)
         if outcome == "evaluated":
             self._checks_evaluated += 1
-            if evaluator is not None:
-                evaluator.completed += 1
         elif outcome == "skipped":
             self._checks_skipped += 1
             if evaluator is not None:
@@ -262,8 +264,9 @@ class TaskProgressTracker:
         else:
             self._checks_failed += 1
             if evaluator is not None:
-                evaluator.completed += 1
                 evaluator.failed += 1
+        if evaluator is not None:
+            evaluator.completed += 1
         self._record_throughput_point()
 
     def _completed_checks(self) -> int:
@@ -282,7 +285,8 @@ class TaskProgressTracker:
     def _compute_throughput(self, now_mono: float) -> dict[str, float]:
         self._prune_throughput(now_mono)
         base_ts, base_samples, base_checks = self._throughput_samples[0]
-        elapsed = now_mono - base_ts
+        effective_base_ts = max(base_ts, now_mono - self._throughput_window_sec)
+        elapsed = now_mono - effective_base_ts
         completed_checks = self._completed_checks()
         if elapsed <= 0:
             return {
@@ -315,10 +319,29 @@ class TaskProgressTracker:
         self._samples_in_progress = 0
         self._checks_in_progress = 0
         now_mono = self._mono()
-        for acc in self._stages.values():
-            acc.active_started_mono = None
+        flushed_eval_ms = 0.0
         for evaluator in self._evaluators.values():
+            if not evaluator.active_starts:
+                continue
+            for started in evaluator.active_starts.values():
+                elapsed_ms = max(0.0, (now_mono - started) * 1000.0)
+                evaluator.cumulative_ms += elapsed_ms
+                evaluator.timed_count += 1
+                flushed_eval_ms += elapsed_ms
+                if elapsed_ms > evaluator.max_ms:
+                    evaluator.max_ms = elapsed_ms
             evaluator.active_starts.clear()
+        for stage_name, acc in self._stages.items():
+            if acc.active_started_mono is None:
+                continue
+            elapsed_ms = max(0.0, (now_mono - acc.active_started_mono) * 1000.0)
+            acc.active_started_mono = None
+            acc.wall_ms += elapsed_ms
+            work_ms = flushed_eval_ms if stage_name == "evaluator_execution" else elapsed_ms
+            acc.cumulative_ms += work_ms
+            acc.count += 1
+            if elapsed_ms > acc.max_ms:
+                acc.max_ms = elapsed_ms
         self._last_persisted_mono = now_mono
         self._sequence += 1
         return self._build_snapshot(now_mono, self._wall())
@@ -326,14 +349,12 @@ class TaskProgressTracker:
     def _build_snapshot(self, now_mono: float, now_wall: datetime) -> dict[str, Any]:
         wall_elapsed_ms = max(0, round((now_mono - self._started_mono) * 1000.0))
 
-        evaluator_in_flight_ms = 0.0
         evaluators_raw: list[dict[str, Any]] = []
         for uuid in self._evaluator_order:
             ev = self._evaluators[uuid]
             active_ms = sum(
                 max(0.0, (now_mono - started) * 1000.0) for started in ev.active_starts.values()
             )
-            evaluator_in_flight_ms += active_ms
             total_ms = ev.cumulative_ms + active_ms
             max_active = max(
                 (max(0.0, (now_mono - started) * 1000.0) for started in ev.active_starts.values()),
@@ -350,8 +371,8 @@ class TaskProgressTracker:
                     "failed": ev.failed,
                     "in_progress": len(ev.active_starts),
                     "cumulative_ms": round(total_ms),
-                    "avg_ms": round(ev.cumulative_ms / ev.completed, 1)
-                    if ev.completed > 0
+                    "avg_ms": round(ev.cumulative_ms / ev.timed_count, 1)
+                    if ev.timed_count > 0
                     else 0.0,
                     "max_ms": round(max(ev.max_ms, max_active)),
                     "_raw_ms": total_ms,
@@ -378,7 +399,7 @@ class TaskProgressTracker:
             )
             stage_wall_ms = acc.wall_ms + in_flight_wall_ms
             if stage_name == "evaluator_execution":
-                stage_cumulative_ms = acc.cumulative_ms + evaluator_in_flight_ms
+                stage_cumulative_ms = total_eval_raw_ms
             else:
                 stage_cumulative_ms = acc.cumulative_ms + in_flight_wall_ms
             stages_raw.append(
@@ -515,6 +536,8 @@ def normalize_task_progress(
     now: datetime | None = None,
 ) -> dict[str, Any] | None:
     """Validate stored Task.progress, reject stale attempts, and derive staleness."""
+    if task_status in (TaskStatus.PENDING, TaskStatus.DISPATCHED):
+        return None
     if not isinstance(raw, dict):
         return None
     if raw.get("schema_version") != PROGRESS_SCHEMA_VERSION:

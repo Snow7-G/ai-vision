@@ -405,8 +405,12 @@ test("captures before, slow trace retrieval, slow LLM judge, and stale progress 
       uuid: "t-stale",
       status: "running",
       attempt: 2,
+      scheduled_at: "2026-12-01T00:54:00.000Z",
+      started_at: "2026-12-01T00:54:05.000Z",
+      gmt_create: "2026-12-01T00:54:00.000Z",
       progress: {
         ...slowLlmJudgeProgress(2, 4),
+        started_at: "2026-12-01T00:54:05.000Z",
         updated_at: "2026-12-01T00:57:30.000Z",
         stale: true,
       },
@@ -463,6 +467,10 @@ test("captures before, slow trace retrieval, slow LLM judge, and stale progress 
   await expect(
     detail.locator('[data-bottleneck-evaluator="dg-llm-slow"]')
   ).toBeVisible()
+  await expect(detail.locator("[data-evaluator-row]").first()).toHaveAttribute(
+    "data-evaluator-row",
+    "dg-llm-slow"
+  )
   await expect(detail.getByText("Wall: 36.4 s")).toBeVisible()
   await expect(detail.getByText("Work: 1m 19s")).toBeVisible()
   await expect(detail.getByText("deep-reasoner-70b").first()).toBeVisible()

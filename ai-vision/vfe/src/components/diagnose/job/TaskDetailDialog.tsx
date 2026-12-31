@@ -43,9 +43,10 @@ import { useSpace } from "@/contexts/SpaceContext"
 import { cancelTask, deleteTask, getTask } from "../diagnoseApi"
 import { JudgeRequestSummaryView } from "../JudgeRequestSummaryView"
 import {
-  TASK_LIVE_POLL_INTERVAL_MS,
   acceptTaskUpdate,
   isActiveTaskStatus,
+  isPermanentPollError,
+  resolveTaskPollInterval,
 } from "../taskProgress"
 import type { TaskDTO } from "../types"
 import { TaskLiveProgressSection } from "./TaskLiveProgressSection"
@@ -78,14 +79,14 @@ export function TaskDetailDialog({
   const [acceptedTask, setAcceptedTask] = useState<TaskDTO | undefined>(
     undefined
   )
+  const acceptedTaskRef = useRef<TaskDTO | undefined>(undefined)
   const lastSeenRef = useRef<{
     uuid: string
     status: TaskDTO["status"]
   } | null>(null)
 
-  if (acceptedTask && acceptedTask.uuid !== taskUuid) {
-    setAcceptedTask(undefined)
-  }
+  const currentAcceptedTask =
+    acceptedTask && acceptedTask.uuid === taskUuid ? acceptedTask : undefined
 
   const taskQuery = useQuery({
     queryKey: ["diagnose-task", spaceId, taskUuid, user?.user_uuid, taskReadId],
@@ -95,32 +96,45 @@ export function TaskDetailDialog({
     staleTime: 0,
     retry: false,
     refetchOnReconnect: true,
-    refetchInterval: (q) => {
-      const current = q.state.data ?? acceptedTask
-      if (!current) return false
-      return isActiveTaskStatus(current.status)
-        ? TASK_LIVE_POLL_INTERVAL_MS
-        : false
-    },
+    refetchInterval: (q) =>
+      resolveTaskPollInterval(
+        taskUuid,
+        currentAcceptedTask,
+        q.state.data,
+        q.state.error
+      ),
   })
+
+  useEffect(() => {
+    if (!taskUuid) {
+      acceptedTaskRef.current = undefined
+      lastSeenRef.current = null
+      return
+    }
+    if (acceptedTaskRef.current?.uuid !== taskUuid) {
+      acceptedTaskRef.current = undefined
+    }
+    if (lastSeenRef.current?.uuid !== taskUuid) {
+      lastSeenRef.current = null
+    }
+  }, [taskUuid])
 
   useEffect(() => {
     const incoming = taskQuery.data
     if (!incoming || incoming.uuid !== taskUuid) return
-    setAcceptedTask((previous) => {
-      const next = acceptTaskUpdate(previous, incoming)
-      const prevSeen = lastSeenRef.current
-      if (
-        prevSeen &&
-        prevSeen.uuid === next.uuid &&
-        isActiveTaskStatus(prevSeen.status) &&
-        !isActiveTaskStatus(next.status)
-      ) {
-        queryClient.invalidateQueries({ queryKey: ["diagnose-tasks"] })
-      }
-      lastSeenRef.current = { uuid: next.uuid, status: next.status }
-      return next
-    })
+    const next = acceptTaskUpdate(acceptedTaskRef.current, incoming)
+    const prevSeen = lastSeenRef.current
+    acceptedTaskRef.current = next
+    lastSeenRef.current = { uuid: next.uuid, status: next.status }
+    setAcceptedTask(next)
+    if (
+      prevSeen &&
+      prevSeen.uuid === next.uuid &&
+      isActiveTaskStatus(prevSeen.status) &&
+      !isActiveTaskStatus(next.status)
+    ) {
+      queryClient.invalidateQueries({ queryKey: ["diagnose-tasks"] })
+    }
   }, [queryClient, taskQuery.data, taskUuid])
 
   const cancelMutation = useMutation({
@@ -146,14 +160,16 @@ export function TaskDetailDialog({
     onError: (e: Error) => toast.error(e.message),
   })
 
-  const task =
-    acceptedTask && acceptedTask.uuid === taskUuid
-      ? acceptedTask
-      : taskQuery.isError
-        ? undefined
-        : taskQuery.data
+  const isPermanentError =
+    taskQuery.isError && isPermanentPollError(taskQuery.error)
+  const task = isPermanentError
+    ? undefined
+    : (currentAcceptedTask ?? (taskQuery.isError ? undefined : taskQuery.data))
   const isReconnecting =
-    !!task && isActiveTaskStatus(task.status) && taskQuery.isError
+    !!task &&
+    isActiveTaskStatus(task.status) &&
+    taskQuery.isError &&
+    !isPermanentError
   const isInitialLoading = taskQuery.isLoading && !task
   const scope =
     currentSpace?.id === spaceId &&

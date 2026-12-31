@@ -240,6 +240,19 @@ def test_normalize_task_progress_enforces_stale_flag_and_attempt_fencing():
         is None
     )
 
+    # Pending and dispatched tasks never expose stale execution progress.
+    for queued_status in (TaskStatus.PENDING, TaskStatus.DISPATCHED):
+        assert (
+            normalize_task_progress(
+                raw,
+                task_status=queued_status,
+                task_attempt=2,
+                stale_after_sec=30.0,
+                now=clock.wall,
+            )
+            is None
+        )
+
     # Corrupted / unsupported schema versions are rejected safely.
     assert (
         normalize_task_progress(
@@ -249,3 +262,172 @@ def test_normalize_task_progress_enforces_stale_flag_and_attempt_fencing():
         )
         is None
     )
+
+
+def test_mid_trace_evaluator_cumulative_work_is_monotonic_when_fast_check_finishes_first():
+    clock = _FakeClock()
+    tracker = TaskProgressTracker(
+        attempt=1,
+        min_persist_interval_sec=0.1,
+        mono_clock=lambda: clock.mono,
+        wall_clock=lambda: clock.wall,
+    )
+    tracker.register_evaluators(
+        [
+            {"diagnoser_uuid": "dg-fast", "name": "Fast Rule", "mode": "rule"},
+            {"diagnoser_uuid": "dg-slow", "name": "Slow LLM", "mode": "llm", "model_name": "m1"},
+        ]
+    )
+    tracker.set_sample_total(1)
+    tracker.set_phase("evaluating")
+    stage_t0 = tracker.start_stage("evaluator_execution")
+    tok_fast = tracker.start_evaluator_check("dg-fast")
+    tok_slow = tracker.start_evaluator_check("dg-slow")
+
+    # Both checks in flight at t+100ms -> cumulative = 200ms.
+    clock.advance(0.1)
+    snap_both_inflight = tracker.snapshot_if_due(force=True)
+    assert snap_both_inflight is not None
+    stages_1 = {s["stage"]: s for s in snap_both_inflight["stages"]}
+    assert stages_1["evaluator_execution"]["cumulative_ms"] == 200
+
+    # Fast check completes at t+120ms while slow check stays in flight -> cumulative must NOT drop!
+    clock.advance(0.02)
+    tracker.finish_evaluator_check("dg-fast", tok_fast, duration_ms=120.0, outcome="evaluated")
+    snap_mid = tracker.snapshot_if_due(force=True)
+    assert snap_mid is not None
+    stages_2 = {s["stage"]: s for s in snap_mid["stages"]}
+    eval_sum_2 = sum(e["cumulative_ms"] for e in snap_mid["evaluators"])
+    assert stages_2["evaluator_execution"]["cumulative_ms"] == eval_sum_2 == 240
+    assert (
+        stages_2["evaluator_execution"]["cumulative_ms"]
+        >= stages_1["evaluator_execution"]["cumulative_ms"]
+    )
+
+    # Slow check completes at t+300ms -> cumulative reaches 120 + 300 = 420ms.
+    clock.advance(0.18)
+    tracker.finish_evaluator_check("dg-slow", tok_slow, duration_ms=300.0, outcome="evaluated")
+    tracker.finish_stage("evaluator_execution", stage_t0, count=2, cumulative_ms=420.0)
+    snap_done = tracker.snapshot_if_due(force=True)
+    assert snap_done is not None
+    stages_3 = {s["stage"]: s for s in snap_done["stages"]}
+    assert stages_3["evaluator_execution"]["cumulative_ms"] == 420
+
+
+def test_finish_flushes_in_flight_stage_and_evaluator_timings_on_failure():
+    clock = _FakeClock()
+    tracker = TaskProgressTracker(
+        attempt=1,
+        min_persist_interval_sec=1.0,
+        mono_clock=lambda: clock.mono,
+        wall_clock=lambda: clock.wall,
+    )
+    tracker.register_evaluators(
+        [
+            {"diagnoser_uuid": "dg-llm", "name": "Stalled Judge", "mode": "llm", "model_name": "m"},
+        ]
+    )
+    tracker.set_phase("evaluating")
+    tracker.start_stage("evaluator_execution")
+    tracker.start_evaluator_check("dg-llm")
+    clock.advance(2.5)
+
+    # Failure interrupts execution without finish_stage / finish_evaluator_check.
+    failed = tracker.finish(status="failed")
+    assert failed["phase"] == "failed"
+    stages = {s["stage"]: s for s in failed["stages"]}
+    assert stages["evaluator_execution"]["wall_ms"] == 2500
+    assert stages["evaluator_execution"]["cumulative_ms"] == 2500
+    assert stages["evaluator_execution"]["count"] == 1
+    assert stages["evaluator_execution"]["active"] is False
+    assert failed["evaluators"][0]["cumulative_ms"] == 2500
+    assert failed["evaluators"][0]["max_ms"] == 2500
+    assert failed["evaluators"][0]["in_progress"] == 0
+    assert failed["bottleneck"]["kind"] == "evaluator"
+    assert failed["bottleneck"]["diagnoser_uuid"] == "dg-llm"
+
+
+def test_evaluator_completed_and_avg_ms_consistent_across_evaluated_skipped_and_failed():
+    clock = _FakeClock()
+    tracker = TaskProgressTracker(
+        attempt=1,
+        min_persist_interval_sec=1.0,
+        mono_clock=lambda: clock.mono,
+        wall_clock=lambda: clock.wall,
+    )
+    tracker.register_evaluators(
+        [{"diagnoser_uuid": "dg-1", "name": "Mixed Check", "mode": "llm", "model_name": "m"}]
+    )
+    tracker.set_sample_total(4)
+
+    # 1 evaluated (100ms), 2 timed applicability skips (80ms, 90ms), 1 untimed pre-eval skip.
+    t1 = tracker.start_evaluator_check("dg-1")
+    tracker.finish_evaluator_check("dg-1", t1, duration_ms=100.0, outcome="evaluated")
+    t2 = tracker.start_evaluator_check("dg-1")
+    tracker.finish_evaluator_check("dg-1", t2, duration_ms=80.0, outcome="skipped")
+    t3 = tracker.start_evaluator_check("dg-1")
+    tracker.finish_evaluator_check("dg-1", t3, duration_ms=90.0, outcome="skipped")
+    tracker.record_immediate_check("dg-1", outcome="skipped")
+
+    snap = tracker.snapshot_if_due(force=True)
+    assert snap is not None
+    ev = snap["evaluators"][0]
+    assert snap["checks"]["completed"] == 4
+    assert ev["completed"] == 4
+    assert ev["skipped"] == 3
+    assert ev["failed"] == 0
+    assert ev["cumulative_ms"] == 270
+    assert ev["max_ms"] == 100
+    # Timed average is (100 + 80 + 90) / 3 = 90.0 ms, strictly <= max_ms (100 ms).
+    assert ev["avg_ms"] == 90.0
+    assert ev["avg_ms"] <= ev["max_ms"]
+
+
+def test_sliding_window_throughput_recovers_accurately_after_long_pause():
+    clock = _FakeClock()
+    tracker = TaskProgressTracker(
+        attempt=1,
+        min_persist_interval_sec=1.0,
+        throughput_window_sec=30.0,
+        mono_clock=lambda: clock.mono,
+        wall_clock=lambda: clock.wall,
+    )
+    tracker.register_evaluators([{"diagnoser_uuid": "dg-1", "name": "Rule", "mode": "rule"}])
+    tracker.set_sample_total(100)
+
+    # Initial 5 samples at t=1s.
+    clock.advance(1.0)
+    for _ in range(5):
+        tracker.record_immediate_check("dg-1", outcome="evaluated")
+        tracker.record_sample_completed()
+
+    # Long stall of 120s (> 30s window), then 15 samples completed over 5s.
+    clock.advance(120.0)
+    for _ in range(15):
+        clock.advance(5.0 / 15.0)
+        tracker.record_immediate_check("dg-1", outcome="evaluated")
+        tracker.record_sample_completed()
+
+    snap = tracker.snapshot_if_due(force=True)
+    assert snap is not None
+    # Clamped to the 30s window: 15 samples / 30s = 0.50 samples/s (not 15 / 125s = 0.12).
+    assert snap["throughput"]["samples_per_sec"] == pytest.approx(0.5, abs=0.02)
+    assert snap["throughput"]["checks_per_sec"] == pytest.approx(0.5, abs=0.02)
+
+
+def test_default_wall_clock_persists_timezone_aware_iso_timestamps():
+    tracker = TaskProgressTracker(attempt=1)
+    snap = tracker.snapshot_if_due(force=True)
+    assert snap is not None
+    parsed_started = datetime.fromisoformat(snap["started_at"])
+    parsed_updated = datetime.fromisoformat(snap["updated_at"])
+    assert parsed_started.tzinfo is not None
+    assert parsed_updated.tzinfo is not None
+    normalized = normalize_task_progress(
+        snap,
+        task_status=TaskStatus.RUNNING,
+        task_attempt=1,
+        stale_after_sec=60.0,
+    )
+    assert normalized is not None
+    assert normalized["stale"] is False

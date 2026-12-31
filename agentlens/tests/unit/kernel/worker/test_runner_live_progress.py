@@ -32,13 +32,15 @@ from agentlens.domain.job import Job
 from agentlens.domain.model_connection import ModelConnection
 from agentlens.domain.task import Task
 from agentlens.infra.antcollector import InMemoryAntcollectorClient
-from agentlens.infra.ob.models import Base
+from agentlens.infra.ob.models import Base, TaskModel
 from agentlens.infra.ob.tables.dataset_table import DatasetTable
 from agentlens.infra.ob.tables.diagnoser_table import DiagnoserTable
+from agentlens.infra.ob.tables.heartbeat_table import HeartbeatTable
 from agentlens.infra.ob.tables.job_table import JobTable
 from agentlens.infra.ob.tables.model_connection_table import ModelConnectionTable
 from agentlens.infra.ob.tables.task_table import TaskTable
 from agentlens.infra.signoz.client import InMemorySignozClient
+from agentlens.kernel.master.rescue_loop import RescueLoop
 from agentlens.kernel.worker.runner import Runner
 from agentlens.service.datasource.signoz import TraceStore
 from agentlens.service.diagnosis_record_store import DiagnosisRecordStore
@@ -627,3 +629,126 @@ def test_attempt_fencing_rejects_stale_progress_writes_and_reads(sqlite_sf):
         out_stale = _out(current)
         assert out_stale.progress is not None
         assert out_stale.progress.stale is True
+
+
+def test_defer_running_and_dispatch_timeout_rescue_clear_stale_progress(sqlite_sf):
+    now = datetime.now()
+    stale_progress = {
+        "schema_version": 1,
+        "attempt": 1,
+        "sequence": 4,
+        "phase": "evaluating",
+        "started_at": now.astimezone().isoformat(),
+        "updated_at": now.astimezone().isoformat(),
+        "samples": {"total": 10, "completed": 2, "in_progress": 1, "failed": 0},
+        "checks": {
+            "total": 10,
+            "completed": 2,
+            "evaluated": 2,
+            "skipped": 0,
+            "failed": 0,
+            "in_progress": 1,
+        },
+        "timing": {"wall_elapsed_ms": 200, "cumulative_work_ms": 200, "parallelism_ratio": 1.0},
+        "throughput": {"window_sec": 30.0, "samples_per_sec": 10.0, "checks_per_sec": 10.0},
+        "stages": [],
+        "evaluators": [],
+        "bottleneck": None,
+    }
+    task_defer = new_task_uuid()
+    task_rescue = new_task_uuid()
+
+    with sqlite_sf() as session:
+        table = TaskTable(session)
+        for uuid in (task_defer, task_rescue):
+            table.insert(
+                Task(
+                    uuid=uuid,
+                    job_uuid="j-defer",
+                    status=TaskStatus.PENDING,
+                    worker=None,
+                    scheduled_at=now,
+                    started_at=None,
+                    finished_at=None,
+                    attempt=0,
+                    msg="",
+                    gmt_create=now,
+                    gmt_modified=now,
+                    creator=None,
+                    modifier=None,
+                )
+            )
+        # 1) defer_running must clear progress when returning RUNNING -> PENDING.
+        assert table.cas_dispatch(task_defer, "worker-1")
+        assert table.cas_start_running(task_defer, "worker-1")
+        assert table.update_progress(task_defer, "worker-1", 1, stale_progress) is True
+        table.defer_running(task_defer, "worker-1", 1)
+        deferred = table.get_by_uuid(task_defer)
+        assert deferred is not None
+        assert deferred.status == TaskStatus.PENDING
+        assert deferred.progress is None
+        assert _out(deferred).progress is None
+
+        # 2) _rescue_dispatched_timeout must clear stale progress on timed-out DISPATCHED tasks.
+        assert table.cas_dispatch(task_rescue, "worker-2")
+        row = session.query(TaskModel).filter(TaskModel.uuid == task_rescue).one()
+        row.progress = stale_progress
+        row.gmt_modified = now - timedelta(seconds=600)
+        session.commit()
+
+        rescue = RescueLoop(
+            task_table=table,
+            heartbeat_table=HeartbeatTable(session),
+            dispatch_timeout_sec=60,
+            alive_threshold_sec=120,
+            max_task_attempts=2,
+        )
+        rescue._rescue_dispatched_timeout()
+        session.expire_all()
+        rescued = table.get_by_uuid(task_rescue)
+        assert rescued is not None
+        assert rescued.status == TaskStatus.PENDING
+        assert rescued.progress is None
+        assert _out(rescued).progress is None
+
+
+def test_hydrating_traces_snapshot_marks_trace_retrieval_active(
+    sqlite_sf,
+    register_timed_executors,
+):
+    env = _seed_identical_workload(sqlite_sf, suffix="hyd", trace_count=4)
+    hydrating_snapshots: list[dict] = []
+    original_update_progress = TaskTable.update_progress
+
+    def spy_update_progress(self, uuid, worker, attempt, progress):
+        if progress.get("phase") == "hydrating_traces":
+            hydrating_snapshots.append(progress)
+        return original_update_progress(self, uuid, worker, attempt, progress)
+
+    TaskTable.update_progress = spy_update_progress  # type: ignore[method-assign]
+    try:
+        with sqlite_sf() as session:
+            runner = Runner(
+                task_table=TaskTable(session),
+                job_table=JobTable(session),
+                dataset_table=DatasetTable(session),
+                diagnoser_table=DiagnoserTable(session),
+                trace_store=_make_slow_trace_store(env["signoz"], hydrate_delay_sec=0.02),
+                record_store=DiagnosisRecordStore(
+                    env["signoz"], env["antcollector"], table="agentlens_trace"
+                ),
+                task_stats_store=TaskStatsStore(
+                    env["signoz"], env["antcollector"], table="agentlens_trace"
+                ),
+                self_uuid="worker-a/10.0.0.1",
+                session_factory=sqlite_sf,
+                progress_update_interval_sec=0.001,
+            )
+            runner._run_sync(env["task"].uuid)
+    finally:
+        TaskTable.update_progress = original_update_progress  # type: ignore[method-assign]
+
+    assert hydrating_snapshots
+    first_hyd = hydrating_snapshots[0]
+    stages = {s["stage"]: s for s in first_hyd["stages"]}
+    assert stages["trace_retrieval"]["active"] is True

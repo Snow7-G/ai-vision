@@ -338,14 +338,21 @@ export function ExecutionHistoryDrawer({
                             <TaskStatusText
                               status={task.status}
                               message={
-                                tasksQuery.isFetching ? undefined : task.msg
+                                tasksQuery.isPlaceholderData ||
+                                isRevalidatingCachedPage
+                                  ? undefined
+                                  : task.msg
                               }
                               stats={
-                                tasksQuery.isFetching ? undefined : task.stats
+                                tasksQuery.isPlaceholderData ||
+                                isRevalidatingCachedPage
+                                  ? undefined
+                                  : task.stats
                               }
                               progress={task.progress}
                               metadata={
-                                tasksQuery.isFetching
+                                tasksQuery.isPlaceholderData ||
+                                isRevalidatingCachedPage
                                   ? undefined
                                   : task.definitionMetadata
                               }

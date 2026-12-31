@@ -296,6 +296,7 @@ class TaskTable:
                 status=TaskStatus.PENDING.value,
                 worker=None,
                 started_at=None,
+                progress=None,
                 gmt_modified=datetime.now(),
             )
         )

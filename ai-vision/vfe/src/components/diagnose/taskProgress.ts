@@ -61,18 +61,68 @@ export function acceptTaskUpdate(
   return incoming
 }
 
-export function isProgressStale(
-  task: Pick<TaskDTO, "status" | "progress">,
-  nowMs: number = Date.now()
-): boolean {
-  const progress = task.progress
-  if (task.status !== "running" || !progress) return false
-  if (progress.stale) return true
-  const updatedMs = Date.parse(progress.updated_at)
-  if (Number.isFinite(updatedMs) && progress.stale_after_sec > 0) {
-    return nowMs - updatedMs > progress.stale_after_sec * 1000
+/**
+ * Permanent 4xx / authentication failures should stop background polling rather
+ * than looping forever or presenting a transient reconnecting banner.
+ */
+export function isPermanentPollError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false
+  if ("name" in error && error.name === "ApiAuthRedirectError") {
+    return true
+  }
+  if ("statusCode" in error && typeof error.statusCode === "number") {
+    const status = error.statusCode
+    return status >= 400 && status < 500 && status !== 408 && status !== 429
+  }
+  if (
+    "name" in error &&
+    error.name === "ApiBusinessError" &&
+    "code" in error &&
+    (typeof error.code === "number" || typeof error.code === "string")
+  ) {
+    const numericCode = Number(error.code)
+    return (
+      numericCode === 3002 ||
+      numericCode === 4010 ||
+      numericCode === 4030 ||
+      numericCode === 4040
+    )
   }
   return false
+}
+
+/**
+ * Computes the next polling interval for TaskDetailDialog using the guarded
+ * acceptedTask when available so stale responses cannot restart polling after
+ * terminal completion, and stopping immediately on permanent 4xx/auth errors.
+ */
+export function resolveTaskPollInterval(
+  taskUuid: string | null,
+  acceptedTask: TaskDTO | undefined,
+  queryData: TaskDTO | undefined,
+  queryError: unknown
+): number | false {
+  if (!taskUuid || isPermanentPollError(queryError)) {
+    return false
+  }
+  const guarded =
+    acceptedTask && acceptedTask.uuid === taskUuid
+      ? acceptedTask
+      : queryData && queryData.uuid === taskUuid
+        ? sanitizeTaskProgress(queryData)
+        : undefined
+  if (!guarded) return false
+  return isActiveTaskStatus(guarded.status) ? TASK_LIVE_POLL_INTERVAL_MS : false
+}
+
+/**
+ * Trusts server-derived `progress.stale` as the single source of truth so
+ * client clock skew cannot trigger false-positive stall warnings.
+ */
+export function isProgressStale(
+  task: Pick<TaskDTO, "status" | "progress">
+): boolean {
+  return task.status === "running" && Boolean(task.progress?.stale)
 }
 
 export function progressPercent(
