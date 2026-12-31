@@ -74,6 +74,10 @@ function nextDemoScene(scenario: string) {
   return `${scenario}-${Date.now()}`
 }
 
+function parseGuideSpanIds(raw: string) {
+  return raw ? raw.split(",").filter((id) => /^[0-9a-f]{16}$/.test(id)) : []
+}
+
 function visible(selector: string) {
   return (
     Array.from(document.querySelectorAll<HTMLElement>(selector)).find(
@@ -774,11 +778,7 @@ function GuideSession({
   const detailToolErrorSpansRaw = detailToolErrorAnswered
     ? (detailAssistant.dataset.guideToolErrorSpans ?? "")
     : ""
-  const detailToolErrorSpans = detailToolErrorSpansRaw
-    ? detailToolErrorSpansRaw
-        .split(",")
-        .filter((id) => /^[0-9a-f]{16}$/.test(id))
-    : []
+  const detailToolErrorSpans = parseGuideSpanIds(detailToolErrorSpansRaw)
   const detailToolErrorName = detailToolErrorAnswered
     ? (detailAssistant.dataset.guideToolErrorName ?? "").trim()
     : ""
@@ -834,11 +834,7 @@ function GuideSession({
           : "enhanced"
         : "check"
     }
-    const citedToolSpans = detailToolErrorSpansRaw
-      ? detailToolErrorSpansRaw
-          .split(",")
-          .filter((id) => /^[0-9a-f]{16}$/.test(id))
-      : []
+    const citedToolSpans = parseGuideSpanIds(detailToolErrorSpansRaw)
     const selectedMatchesCited =
       !!detail?.dataset.guideSelected &&
       citedToolSpans.includes(detail.dataset.guideSelected)
@@ -900,10 +896,9 @@ function GuideSession({
       step === "avaExerciseDone" &&
       targetTraceADetail &&
       detail?.dataset.guideState === "ready" &&
-      detailAssistantVisible &&
       !detailToolErrorAnswered
     )
-      next = "avaExerciseAskA"
+      next = detailAssistantVisible ? "avaExerciseAskA" : "avaExerciseOpenA"
     if (step === "enhanced" && targetDetail && mcpSpan) next = "enhancedCall"
     if (step === "enhancedCall" && targetDetail && mcpSummary) next = "enhanced"
     if (["mcpConfig", "mcpImport"].includes(step)) {
@@ -1001,10 +996,6 @@ function GuideSession({
     if (step === "result" && diagnosis && !ruleSucceeded)
       next = ruleSelected ? "run" : "chooseDiagnoser"
     if (next) {
-      const avaCitedSpanId =
-        selectedMatchesCited && detail?.dataset.guideSelected
-          ? detail.dataset.guideSelected
-          : citedToolSpans[0]
       const value: GuideProgress = {
         ...progress,
         step: next,
@@ -1014,11 +1005,6 @@ function GuideSession({
           : {}),
         ...(demo && next === "mcpConfigReady"
           ? { demo: { ...demo, mcpConfigSeen: true } }
-          : {}),
-        ...(demo &&
-        (next === "avaExerciseInspectB" || next === "avaExerciseSwitchA") &&
-        avaCitedSpanId
-          ? { demo: { ...demo, avaCitedSpanId } }
           : {}),
       }
       const frame = requestAnimationFrame(() => {
@@ -1269,7 +1255,7 @@ function GuideSession({
             ) ?? detail
           message = "avaExerciseOpen"
         } else {
-          const firstSpan = detailToolErrorSpans[0] ?? demo?.avaCitedSpanId
+          const firstSpan = detailToolErrorSpans[0]
           target =
             (firstSpan
               ? visible(
@@ -1340,19 +1326,31 @@ function GuideSession({
         message = "avaExerciseAskA"
       }
     } else if (step === "avaExerciseDone") {
-      target =
-        detailAssistantVisible ??
-        visible(
-          '[data-testid="native-trace-detail"] [data-testid="trace-assistant-open"]'
-        ) ??
-        detail
-      exerciseCount = detailToolErrorCount ?? 0
-      exerciseCallName = detailToolErrorName
-      if (exerciseCount > 0 && exerciseCallName)
-        message = "avaExerciseDoneFailuresWithName"
-      else if (exerciseCount > 0) message = "avaExerciseDoneFailures"
-      else message = "avaExerciseDoneClean"
-      action = "openOwnProject"
+      if (!detailToolErrorAnswered || detailToolErrorCount === null) {
+        target = detailAssistantVisible
+          ? (visible('[data-product-guide="assistant-composer"]') ??
+            detailAssistantVisible)
+          : (visible(
+              '[data-testid="native-trace-detail"] [data-testid="trace-assistant-open"]'
+            ) ?? detail)
+        message = detailAssistantVisible
+          ? "avaExerciseAskA"
+          : "avaExerciseOpenA"
+      } else {
+        target =
+          detailAssistantVisible ??
+          visible(
+            '[data-testid="native-trace-detail"] [data-testid="trace-assistant-open"]'
+          ) ??
+          detail
+        exerciseCount = detailToolErrorCount
+        exerciseCallName = detailToolErrorName
+        if (exerciseCount > 0 && exerciseCallName)
+          message = "avaExerciseDoneFailuresWithName"
+        else if (exerciseCount > 0) message = "avaExerciseDoneFailures"
+        else message = "avaExerciseDoneClean"
+        action = "openOwnProject"
+      }
     }
   }
   if ((step === "enhanced" || step === "enhancedCall") && demoInRawMode) {
@@ -2036,7 +2034,7 @@ function GuideSession({
           secondaryActionLabel={
             isAvaExerciseStep
               ? t(
-                  step === "avaExerciseDone"
+                  step === "avaExerciseDone" && detailToolErrorAnswered
                     ? "productGuide.actions.continueDemoGuide"
                     : "productGuide.actions.skipExercise"
                 )
@@ -2070,15 +2068,6 @@ function GuideSession({
           }
           onSecondaryAction={() => {
             if (demo && isAvaExerciseStep) {
-              if (step === "avaExerciseDone") {
-                openDemoExerciseTrace(
-                  demo,
-                  demo.traceId,
-                  "enhanced",
-                  "enhanced"
-                )
-                return
-              }
               if (
                 location.pathname === "/trace" &&
                 detail?.dataset.guideTrace === demo.traceId

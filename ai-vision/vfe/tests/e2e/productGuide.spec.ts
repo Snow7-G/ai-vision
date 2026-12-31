@@ -3414,6 +3414,23 @@ test("AVA exercise derives guidance dynamically when trace B failed call and tra
   await expect(card).not.toContainText("knowledge_search")
   await expect(card).not.toContainText("retrieve_policy")
 
+  // Reloading on avaExerciseDone must never fabricate "0 failed tool calls" when AVA unmounts;
+  // it must recover cleanly to avaExerciseOpenA on trace A.
+  await page.reload()
+  await expect(detail).toHaveAttribute(
+    "data-guide-trace",
+    guideComparisonTraceId
+  )
+  await expect(detail).toHaveAttribute("data-guide-state", "ready")
+  await expect(card).toContainText(text("steps.avaExerciseOpenA"))
+  await expect(card).not.toContainText("0 failed tool calls")
+  await expect(
+    card.getByRole("button", {
+      name: text("actions.openOwnProject"),
+      exact: true,
+    })
+  ).toHaveCount(0)
+
   expect(state.assistantModelRequests ?? []).toEqual([])
   expect(state.unexpected).toEqual([])
   expect(errors).toEqual([])

@@ -154,19 +154,14 @@ test("paused demo retains the exact comparison pair and evidence across reload",
       "skillShortfall",
       "unknownUsage",
     ] as const) {
-      const demoWithAva = {
-        ...enrichedDemo,
-        avaCitedSpanId: "3333333333333333",
-      }
-      saveGuideProgress("demo", { step, status: "paused", demo: demoWithAva })
+      saveGuideProgress("demo", { step, status: "paused", demo: enrichedDemo })
       assert.deepEqual(readGuideProgress("demo"), {
         step,
         status: "paused",
-        demo: demoWithAva,
+        demo: enrichedDemo,
       })
     }
     for (const invalid of [
-      { ...enrichedDemo, avaCitedSpanId: "bad-span" },
       { ...enrichedDemo, subagentTraceId: "bad-trace" },
       { ...enrichedDemo, subagentSpanId: "bad-span" },
       { ...enrichedDemo, skillTraceId: "bad-trace" },
