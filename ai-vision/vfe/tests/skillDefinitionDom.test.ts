@@ -288,8 +288,15 @@ test("Skill history classifies failures independently of provenance and requires
   }
 })
 
-test("Skill history sorting keeps expanded and copied state off other unlinked events", async () => {
-  const events = ["older", "newer"].map((lastError, index) => ({
+test("Skill history sorting keeps expanded and copied state off other unlinked events", () =>
+  checkUnlinkedHistoryState("sort"))
+
+test("Skill history refetch keeps expanded and copied state off a replacement event with the same filters", () =>
+  checkUnlinkedHistoryState("refetch"))
+
+async function checkUnlinkedHistoryState(change: "sort" | "refetch") {
+  let dataUpdatedAt = 1
+  const events = ["older", "newer", "latest"].map((lastError, index) => ({
     name: "docs",
     status: "error",
     failedRead: false,
@@ -301,10 +308,14 @@ test("Skill history sorting keeps expanded and copied state off other unlinked e
     durationMs: 7,
     lastError,
   }))
+  let page = events.slice(0, 2)
   const ui = await definitionFixture(({ queryKey }) => {
     const { sort } = queryKey.at(-1) as SkillHistoryFilters
-    const calls = sort === "oldest" ? events : events.toReversed()
-    return { data: { calls, page: 1, totalPages: 1, total: calls.length } }
+    const calls = sort === "oldest" ? page : page.toReversed()
+    return {
+      dataUpdatedAt,
+      data: { calls, page: 1, totalPages: 1, total: calls.length },
+    }
   })
   const { SkillDrawer } = ui.load<{
     SkillDrawer: ComponentType<Record<string, unknown>>
@@ -313,14 +324,16 @@ test("Skill history sorting keeps expanded and copied state off other unlinked e
     Object.defineProperty(ui.document.defaultView!.navigator, "clipboard", {
       value: { writeText: async () => {} },
     })
-    await ui.renderNode(
-      createElement(SkillDrawer, {
-        skillName: "docs",
-        stat: null,
-        history: { params: { agentProduct: "Codex" } },
-        onClose() {},
-      })
-    )
+    const render = () =>
+      ui.renderNode(
+        createElement(SkillDrawer, {
+          skillName: "docs",
+          stat: null,
+          history: { params: { agentProduct: "Codex" } },
+          onClose() {},
+        })
+      )
+    await render()
     const tab = ui.document.querySelectorAll<HTMLElement>('[role="tab"]')[1]
     await act(async () => tab.focus())
     const sort = ui.document.querySelector<HTMLSelectElement>(
@@ -338,9 +351,18 @@ test("Skill history sorting keeps expanded and copied state off other unlinked e
       first.querySelectorAll("summary").forEach((summary) => summary.click())
       first.querySelector("button")!.click()
     })
+    await render()
+    assert.ok(first.isConnected)
     assert.equal(first.querySelectorAll("details[open]").length, 2)
     assert.match(first.textContent!, /labs\.skill\.topic\.copied/)
-    await changeSort("recent")
+    if (change === "sort") {
+      await changeSort("recent")
+    } else {
+      page = events.slice(1)
+      dataUpdatedAt++
+      await render()
+      assert.equal(sort.value, "oldest")
+    }
     const next = ui.document.querySelector("li")!
     assert.match(next.textContent!, /newer/)
     assert.equal(next.querySelectorAll("details[open]").length, 0)
@@ -349,7 +371,7 @@ test("Skill history sorting keeps expanded and copied state off other unlinked e
   } finally {
     await ui.cleanup()
   }
-})
+}
 
 test("Skill local definitions do not fabricate repository revisions or import timestamps", async () => {
   const ui = await definitionFixture()

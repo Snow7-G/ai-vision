@@ -1042,7 +1042,7 @@ function SkillCallHistory({
           </p>
           <RecentCalls
             calls={result.calls ?? []}
-            unlinkedScope={JSON.stringify(filters)}
+            unlinkedScope={JSON.stringify([filters, query.dataUpdatedAt])}
             emptyMessage={
               result.total === 0 && result.unfilteredTotal > 0
                 ? t("labs.skill.drawer.noMatchingCalls")
