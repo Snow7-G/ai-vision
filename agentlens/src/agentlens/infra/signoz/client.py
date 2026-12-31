@@ -66,6 +66,13 @@ class InMemorySignozClient:
                 return quote_literal(str(value))
 
             sql = re.sub(r":([A-Za-z_][A-Za-z0-9_]*)", render_parameter, sql)
+        derived = re.search(
+            r"\bFROM\s*\((SELECT\b.*)\)\s+AS\s+`_deduped`(?=\s|$)",
+            sql,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if derived is not None:
+            sql = derived.group(1)
         table, where, where_in, where_not, where_not_null, where_gte, where_lt = _parse_simple_sql(
             sql
         )

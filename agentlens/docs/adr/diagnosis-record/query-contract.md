@@ -282,8 +282,8 @@ summary 不完全一致。临时分支若未按期清理会形成长期兼容负
 
 ```yaml
 record_id: diagnosis-record/query-contract@20261028-1518
-decision_status: accepted
-implementation_status: implemented
+decision_status: superseded
+implementation_status: retired
 proposed_at: 2026-10-28T15:18+08:00
 decided_at: 2026-10-28T15:22+08:00
 implemented_at: 2026-10-28T15:22+08:00
@@ -367,3 +367,88 @@ Implemented under the current user authorization after review of this decision. 
 limited to record time predicates, proxy defaults and the fixed-Task frontend request. No artificial
 wide dates, collector limits, TaskStats semantics or source Trace data are changed. Targeted tests
 first reproduced the implicit-window and overwritten-endpoint failures, then passed after the fix.
+
+## diagnosis-record-query-contract@20270101-0211
+
+**Push authoritative-version deduplication, filtering, and pagination into SQL beyond 50,000 physical rows**
+
+```yaml
+record_id: diagnosis-record/query-contract@20270101-0211
+decision_status: accepted
+implementation_status: implemented
+proposed_at: 2027-01-01T02:11+08:00
+decided_at: 2027-01-01T02:11+08:00
+implemented_at: 2027-01-01T02:11+08:00
+supersedes:
+  - diagnosis-record/query-contract@20261028-1518
+related_records:
+  - diagnosis-record/verdict-derivation@20260823-1933
+  - metric-result/evidence@20260823-1933
+  - executor/result-parsing@20260823-1933
+affected_objects:
+  - http-api
+  - security
+  - trace-retrieval
+canonical_doc: docs/api.md
+```
+
+### Background
+
+Human reviews append new physical versions of the same logical diagnosis record. Previously,
+`DiagnosisRecordStore.query_record_list` capped its physical read at `LIMIT 50000` before
+application-side deduplication, review-status filtering, sorting, and pagination. Broad queries
+exceeding 50,000 physical rows returned incomplete `total` counts, truncated deep pages, and could
+expose stale pre-review rows when newer feedback revisions fell outside the physical cap.
+
+### Decision
+
+- Remove the 50,000 physical-candidate `LIMIT` from `query_record_list`. Push authoritative-version
+  selection into SQL via `ROW_NUMBER() OVER (PARTITION BY uuid ORDER BY COALESCE(attempt, 0) DESC,
+  period DESC, COALESCE(REPLACE(reviewed_at, 'T', ' '), '') DESC, COALESCE(review_status, '') DESC)`
+  over all matching physical candidates.
+- Keep immutable scope/identity predicates (`org_id`, `name`, `job_uuid`, `task_uuid`,
+  `diagnoser_uuid`, `owner_id`, `exp_ver_id`, `model`, time window) and `verdict` in the pre-dedup
+  candidate `WHERE` clause. Apply `review_status` and `keyword` filters in the outer query strictly
+  after `_rn = 1` so superseded `pending` versions can never reappear once a record is reviewed.
+- Enforce a deterministic total order in SQL: empty/NULL sort values always sort last (`NULLS LAST`)
+  in both `asc` and `desc` directions, datetime strings normalize `T` to space for consistent
+  comparison, and ties break deterministically by `attributes.uuid ASC, attributes.job_uuid ASC`.
+- Compute exact deduplicated `total` via `COUNT(*) OVER ()` alongside bounded `LIMIT / OFFSET`
+  paging (falling back to a lightweight `COUNT(*)` query only when `offset > 0` returns zero rows or
+  `limit == 0`), so Python receives only the requested page rows rather than the full physical scan.
+  For `category` queries that require strict Python validation of `record.body` frozen definitions,
+  scan SQL-deduplicated, SQL-sorted logical rows in bounded batches without any 50,000 row cap.
+- Retain all existing record query contracts from `diagnosis-record/query-contract@20261028-1518`:
+  exact-Task implicit-window exemption, seven-day default window, frozen definitions, legacy body
+  compatibility, optional legacy column retry, and Space/Job authorization boundaries.
+
+### Unchanged
+
+HTTP request parameters (`limit`, `offset`, `sort_by`, `sort_order`, filters), compact list response
+fields, detail reads, feedback writes, TaskStats, and upstream Django Space/Job authorization remain
+unchanged. Stateless offset pagination remains per-request rather than pinned across pages: concurrent
+reviews arriving between page requests become visible on subsequent pages (and may shift offsets when
+filtering or sorting by mutable review fields), while fixed datasets traverse every logical record
+exactly once.
+
+### Impact and risks
+
+Broad queries beyond 50,000 physical rows now return complete deduplicated totals and pages while
+keeping Python memory bounded to page size (or bounded category scan batch size). Windowed
+deduplication shifts grouping/sorting work to the telemetry SQL engine; very large datasets benefit
+from appropriate indexes on `(org_id, span_name, timestamp)` and JSON projections. Rolling back
+restores the 50,000 physical-row cap without schema or stored-data changes.
+
+### Validation
+
+Verify generated SQL for both `SignozObDialect` and `FlatColumnDialect`, verify exact 60,000 logical
+records + 40,000 appended reviews (100,000 physical rows) full traversal (`total == 60,000`, zero
+duplicates, zero gaps), verify `pending -> confirmed` exclusion under `review_status=pending`, verify
+tied and NULL timestamps across multiple Jobs, verify Space/Job/org isolation, and retain all
+existing unit and ADR checks.
+
+### Implementation notes
+
+Implemented in `DiagnosisRecordStore.query_record_list` with derived-table compatibility in
+`InMemorySignozClient` for existing predicate-stub unit tests, plus documentation updates in
+`docs/api.md` and `docs/adr/diagnosis-record/query-contract.md`.
