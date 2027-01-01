@@ -867,6 +867,131 @@ def test_runner_close_executors_shuts_down_eval_pool_before_closing_executors():
     assert runner._executor_cache == {}
 
 
+def test_runner_preserves_single_arg_build_judge_contract_and_applies_coordinator(monkeypatch):
+    from unittest.mock import Mock
+
+    coord = JudgeConnectionCoordinator(CoordinatorPolicy(initial_concurrency=2, max_concurrency=2))
+    conn = SimpleNamespace(
+        uuid="conn-single-arg",
+        space_uuid="s",
+        endpoint="https://fixture.invalid/v1",
+        model_name="fixture-model",
+        api_key="fixture-key",
+        status=ModelConnectionStatus.AVAILABLE,
+    )
+    mc_table = SimpleNamespace(
+        get_in_space=lambda uuid, _space: conn if uuid == conn.uuid else None
+    )
+    diag = SimpleNamespace(
+        uuid="dg-single-arg",
+        space_uuid="s",
+        agent_uuid="a",
+        name="single-arg-check",
+        type=DiagnoserType.CUSTOM,
+        mode=DiagnoserMode.LLM,
+        version="1.0.0",
+        spec={
+            "model_connection_uuid": conn.uuid,
+            "prompt": "Evaluate: {{user_query}}",
+            "metrics": [{"name": "quality", "desc": "q"}],
+            "temperature": 0,
+            "enable_thinking": False,
+        },
+    )
+
+    # 1) 1-arg _build_judge monkeypatch returning a Mock (as used by test_check_evidence.py).
+    mock_judge = Mock()
+    mock_judge.judge.return_value = {
+        "metrics": [{"name": "quality", "verdict": "good", "reason": "ok", "evidence": {}}]
+    }
+    monkeypatch.setattr(
+        "agentlens.diagnoser.executors.llm.base._build_judge", lambda spec: mock_judge
+    )
+    runner_mock = Runner(
+        task_table=None,
+        job_table=None,
+        dataset_table=None,
+        diagnoser_table=None,
+        trace_store=None,
+        record_store=SimpleNamespace(write_record=lambda *a, **kw: None),
+        model_connection_table=mc_table,
+        self_uuid="w",
+        judge_coordinator=coord,
+    )
+    acc = _RunAcc(business_time=datetime.now())
+    try:
+        runner_mock._evaluate_all(
+            SimpleNamespace(uuid="t-1", attempt=1, execution_snapshot=None),
+            SimpleNamespace(uuid="j-1", space_uuid="s", spec={"save_badcase_only": False}),
+            [diag],
+            [make_trace(request="hello", final="world")],
+            acc=acc,
+        )
+    finally:
+        runner_mock._close_executors()
+    mock_judge.judge.assert_called_once()
+    assert acc.stats["diagnosers"][diag.uuid]["quality"]["good"] == 1
+
+    # 2) 1-arg _build_judge returning a real LLMJudge still receives the Runner's coordinator & key.
+    built_judges: list[LLMJudge] = []
+
+    def build_real(spec):
+        j = LLMJudge(
+            spec["model"]["endpoint"],
+            spec["model"]["api_key"],
+            spec["model"]["model_id"],
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": (
+                                        '{"metrics":[{"name":"quality","verdict":"good",'
+                                        '"reason":"ok","evidence":{}}]}'
+                                    )
+                                }
+                            }
+                        ]
+                    },
+                )
+            ),
+        )
+        built_judges.append(j)
+        return j
+
+    monkeypatch.setattr("agentlens.diagnoser.executors.llm.base._build_judge", build_real)
+    runner_real = Runner(
+        task_table=None,
+        job_table=None,
+        dataset_table=None,
+        diagnoser_table=None,
+        trace_store=None,
+        record_store=SimpleNamespace(write_record=lambda *a, **kw: None),
+        model_connection_table=mc_table,
+        self_uuid="w",
+        judge_coordinator=coord,
+    )
+    acc_real = _RunAcc(business_time=datetime.now())
+    try:
+        runner_real._evaluate_all(
+            SimpleNamespace(uuid="t-2", attempt=1, execution_snapshot=None),
+            SimpleNamespace(uuid="j-2", space_uuid="s", spec={"save_badcase_only": False}),
+            [diag],
+            [make_trace(request="hello", final="world")],
+            acc=acc_real,
+        )
+    finally:
+        runner_real._close_executors()
+
+    assert len(built_judges) == 1
+    assert built_judges[0]._coordinator is coord
+    assert built_judges[0].connection_key == f"connection:{conn.uuid}"
+    assert coord.snapshot(f"connection:{conn.uuid}").total_succeeded == 1
+    assert coord.snapshot(f"connection:{conn.uuid}").in_flight == 0
+
+
 def _wait_for(predicate, timeout: float = 1.0) -> None:
     deadline = time.monotonic() + timeout
     while not predicate():

@@ -118,12 +118,7 @@ def _valid_attribution_text(value: Any) -> bool:
     return True
 
 
-def _build_judge(
-    spec: dict[str, Any],
-    *,
-    coordinator: JudgeConnectionCoordinator | None = None,
-    connection_key: str | None = None,
-) -> LLMJudge:
+def _build_judge(spec: dict[str, Any]) -> LLMJudge:
     model = spec.get("model") or {}
     base_url = model.get("endpoint")
     api_key = str(model.get("api_key") or "")
@@ -144,16 +139,6 @@ def _build_judge(
         raise JudgeUnavailable(f"LLM spec.{exc}") from exc
     if "request_timeout_sec" in runtime_options:
         runtime_options["timeout"] = runtime_options.pop("request_timeout_sec")
-    extra_kwargs: dict[str, Any] = {}
-    if coordinator is not None:
-        extra_kwargs["coordinator"] = coordinator
-        extra_kwargs["connection_key"] = connection_key or connection_key_for(
-            base_url,
-            model_id,
-            connection_uuid=spec.get("model_connection_uuid"),
-        )
-    elif connection_key is not None:
-        extra_kwargs["connection_key"] = connection_key
     return LLMJudge(
         base_url,
         api_key,
@@ -161,7 +146,6 @@ def _build_judge(
         enable_thinking=enable_thinking,
         temperature=float(temperature),
         **runtime_options,
-        **extra_kwargs,
     )
 
 
@@ -247,6 +231,21 @@ class LlmMetricExecutor(Executor):
         self._connection_key: str | None = connection_key
         self.attempt_hooks_for: Callable[[str], AttemptHooks] | None = None
 
+    def _apply_coordinator(self, judge: LLMJudge) -> None:
+        if not isinstance(judge, LLMJudge):
+            return
+        judge._coordinator = self._coordinator
+        if self._connection_key is not None:
+            judge.connection_key = self._connection_key
+        elif self._coordinator is not None:
+            connection_uuid = self.spec.get("model_connection_uuid")
+            if isinstance(connection_uuid, str) and connection_uuid.strip():
+                judge.connection_key = connection_key_for(
+                    judge.base_url,
+                    judge.model,
+                    connection_uuid=connection_uuid,
+                )
+
     def configure_coordinator(
         self,
         coordinator: JudgeConnectionCoordinator | None,
@@ -255,20 +254,13 @@ class LlmMetricExecutor(Executor):
         self._coordinator = coordinator
         self._connection_key = connection_key
         if self._judge is not None:
-            self._judge._coordinator = coordinator
-            if connection_key is not None:
-                self._judge.connection_key = connection_key
+            self._apply_coordinator(self._judge)
 
     def _judge_client(self) -> LLMJudge:
         if self._judge is None:
-            if self._coordinator is None and self._connection_key is None:
-                self._judge = _build_judge(self.spec)
-            else:
-                self._judge = _build_judge(
-                    self.spec,
-                    coordinator=self._coordinator,
-                    connection_key=self._connection_key,
-                )
+            self._judge = _build_judge(self.spec)
+            if self._coordinator is not None or self._connection_key is not None:
+                self._apply_coordinator(self._judge)
         return self._judge
 
     def close(self) -> None:
