@@ -3053,7 +3053,7 @@ for (const language of ["en-US", "zh-CN", "ja-JP"] as const) {
   }) => {
     const { state, text, errors } = await prepareGuide(
       page,
-      { noAgent: true, empty: true, guidePending: false },
+      { noAgent: true, empty: true, guidePending: false, pilotMarket: true },
       language
     )
     const previewRequests: string[] = []
@@ -3259,7 +3259,7 @@ test("market ?setup= ignores hidden, integration, and unknown products while ope
   for (const ignored of ["HiddenPilot", "langfuse", "UnknownProduct"]) {
     const { state, errors } = await prepareGuide(
       page,
-      { noAgent: true, empty: true, guidePending: false },
+      { noAgent: true, empty: true, guidePending: false, pilotMarket: true },
       "en-US",
       `/access?spaceId=${guideSpace}&tab=market&setup=${ignored}`
     )
@@ -3273,7 +3273,7 @@ test("market ?setup= ignores hidden, integration, and unknown products while ope
 
   const { state, errors } = await prepareGuide(
     page,
-    { noAgent: true, empty: true, guidePending: false },
+    { noAgent: true, empty: true, guidePending: false, pilotMarket: true },
     "en-US",
     `/access?spaceId=${guideSpace}&tab=market&setup=Codex`
   )
