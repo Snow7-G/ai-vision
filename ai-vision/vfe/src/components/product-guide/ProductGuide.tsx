@@ -2176,10 +2176,22 @@ function Spotlight({
   const [rect, setRect] = useState<DOMRect | null>(null)
   const card = useRef<HTMLDivElement>(null)
   const layer = useRef<HTMLDivElement>(null)
+  const targetRef = useRef(target)
   const importDialog =
     parent.dataset.productGuide === "mcp-import" ? parent : null
+  useLayoutEffect(() => {
+    targetRef.current = target
+  }, [target])
   useEffect(() => {
     // Each guide step mounts a new card. Live message updates preserve keyboard focus.
+    // Never steal focus from a form control the user is already editing inside the target.
+    const active = parent.ownerDocument.activeElement
+    if (
+      active instanceof HTMLElement &&
+      targetRef.current?.contains(active) &&
+      active.matches('input, textarea, select, [contenteditable="true"]')
+    )
+      return
     card.current?.focus({ preventScroll: true })
   }, [parent])
   useLayoutEffect(() => {

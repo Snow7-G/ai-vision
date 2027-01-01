@@ -3219,6 +3219,7 @@ test("AVA timeout investigation exercise checks trace B, excludes retry, clears 
 
   const input = assistant.locator("textarea")
   await input.fill("Which tools failed?")
+  await expect(input).toHaveValue("Which tools failed?")
   await input.press("Enter")
 
   // In trace B, cite ONLY the first failed retrieve_policy call; exclude the successful retry.
@@ -3265,10 +3266,12 @@ test("AVA timeout investigation exercise checks trace B, excludes retry, clears 
   await expect(assistantA).toBeVisible()
   await expect(assistantA.getByTestId("trace-evidence")).toHaveCount(0)
   await expect(assistantA).not.toContainText("504 Gateway Timeout")
+  await expect(card).toContainText(text("exerciseQuestion"))
 
   // Ask the same question independently in trace A.
   const inputA = assistantA.locator("textarea")
   await inputA.fill("Which tools failed?")
+  await expect(inputA).toHaveValue("Which tools failed?")
   await inputA.press("Enter")
   await expect(assistantA).toHaveAttribute(
     "data-guide-tool-error-query",
@@ -3366,8 +3369,11 @@ test("AVA exercise derives guidance dynamically when trace B failed call and tra
   await expect(card).toContainText(text("steps.avaExerciseOpen"))
   await detail.getByTestId("trace-assistant-open").click()
   const assistantB = detail.getByTestId("trace-assistant")
-  await assistantB.locator("textarea").fill("Which tools failed?")
-  await assistantB.locator("textarea").press("Enter")
+  await expect(card).toContainText(text("exerciseQuestion"))
+  const inputB = assistantB.locator("textarea")
+  await inputB.fill("Which tools failed?")
+  await expect(inputB).toHaveValue("Which tools failed?")
+  await inputB.press("Enter")
 
   const evidenceB = assistantB.getByTestId("trace-evidence")
   await expect(evidenceB).toHaveCount(1)
@@ -3399,9 +3405,12 @@ test("AVA exercise derives guidance dynamically when trace B failed call and tra
   const assistantA = detail.getByTestId("trace-assistant")
   await expect(assistantA.getByTestId("trace-evidence")).toHaveCount(0)
   await expect(assistantA).not.toContainText("knowledge_search")
+  await expect(card).toContainText(text("exerciseQuestion"))
 
-  await assistantA.locator("textarea").fill("Which tools failed?")
-  await assistantA.locator("textarea").press("Enter")
+  const inputA = assistantA.locator("textarea")
+  await inputA.fill("Which tools failed?")
+  await expect(inputA).toHaveValue("Which tools failed?")
+  await inputA.press("Enter")
   const evidenceA = assistantA.getByTestId("trace-evidence")
   await expect(evidenceA).toHaveCount(1)
   await expect(evidenceA.first()).toHaveAttribute(
@@ -3541,8 +3550,11 @@ test("AVA exercise supports mid-exercise skip, manual trace switching, replay, a
   await expect(card).toContainText(text("steps.avaExerciseOpen"))
   await detail.getByTestId("trace-assistant-open").click()
   const assistant = detail.getByTestId("trace-assistant")
-  await assistant.locator("textarea").fill("Which tools failed?")
-  await assistant.locator("textarea").press("Enter")
+  await expect(card).toContainText(text("exerciseQuestion"))
+  const input = assistant.locator("textarea")
+  await input.fill("Which tools failed?")
+  await expect(input).toHaveValue("Which tools failed?")
+  await input.press("Enter")
   await assistant.getByTestId("trace-evidence").first().click()
   await expect(
     card.getByRole("button", {
@@ -3568,8 +3580,11 @@ test("AVA exercise supports mid-exercise skip, manual trace switching, replay, a
   await expect(card).toContainText(text("steps.avaExerciseOpenA"))
   await detail.getByTestId("trace-assistant-open").click()
   const assistantA = detail.getByTestId("trace-assistant")
-  await assistantA.locator("textarea").fill("Which tools failed?")
-  await assistantA.locator("textarea").press("Enter")
+  await expect(card).toContainText(text("exerciseQuestion"))
+  const inputA = assistantA.locator("textarea")
+  await inputA.fill("Which tools failed?")
+  await expect(inputA).toHaveValue("Which tools failed?")
+  await inputA.press("Enter")
   await expect(card).toContainText(text("steps.avaExerciseDoneClean"))
 
   // With an existing non-demo Agent in the space, "Use in my project" navigates straight to that project's traces without launching the exercise.
