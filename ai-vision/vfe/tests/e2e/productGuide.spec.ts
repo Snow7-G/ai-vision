@@ -3051,10 +3051,17 @@ for (const language of ["en-US", "zh-CN", "ja-JP"] as const) {
   test(`LoongSuite Pilot content capture preview compares off/on states, resets on reopen, and links voluntarily to Codex setup in ${language}`, async ({
     page,
   }) => {
+    const initialAgentsLoaded = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname ===
+          `/api/v2/spaces/${guideSpace}/agents` &&
+        response.request().method() === "GET"
+    )
     const { state, text, errors } = await prepareGuide(
       page,
       { noAgent: true, empty: true, guidePending: false, pilotMarket: true },
-      language
+      language,
+      `/dashboard?spaceId=${guideSpace}&range=7d`
     )
     const previewRequests: string[] = []
     const recordPreviewRequest = (request: {
@@ -3079,6 +3086,7 @@ for (const language of ["en-US", "zh-CN", "ja-JP"] as const) {
       name: text("demo.headerEntry"),
       exact: true,
     })
+    await initialAgentsLoaded
     await expect(headerTrigger).toBeVisible()
     await page.waitForLoadState("networkidle")
     page.on("request", recordPreviewRequest)
