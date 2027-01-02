@@ -69,11 +69,6 @@ export type CompareGroup =
   | "memory"
   | "skill"
 
-export interface CompareMcpIdentity {
-  serverId: string | null
-  toolName: string | null
-}
-
 export interface CompareEnhancedCall {
   group: CompareGroup
   tool: string
@@ -89,7 +84,7 @@ export interface CompareEnhancedCall {
   /** Verified hit count for memory calls; null for the other groups. */
   hits: number | null
   /** Service and tool identity from resolveMcpSpanInfo when this span is an MCP call. */
-  mcpIdentity?: CompareMcpIdentity
+  mcpIdentity?: { serverId: string | null; toolName: string | null }
   conversation?: Extract<SpanContentModel, { kind: "conversation" }>
   modelPresentation?: ReturnType<typeof getModelSpanPresentation>
   powerContext?: PowerContextSpanInfo & {
