@@ -3,11 +3,8 @@ from datetime import datetime, timedelta
 import pytest
 
 from agentlens.domain.enums import TaskStatus
-from agentlens.domain.task_progress import (
-    PROGRESS_SCHEMA_VERSION,
-    TaskProgressTracker,
-    normalize_task_progress,
-)
+from agentlens.domain.task_progress import PROGRESS_SCHEMA_VERSION, TaskProgressTracker
+from agentlens.domain.task_progress_read import normalize_task_progress
 
 
 class _FakeClock:

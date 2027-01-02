@@ -1646,7 +1646,6 @@
           "pre_evaluating": "预评估中",
           "hydrating_traces": "拉取 Trace",
           "evaluating": "执行评估中",
-          "finalizing": "收尾中",
           "completed": "已完成",
           "failed": "已失败"
         },

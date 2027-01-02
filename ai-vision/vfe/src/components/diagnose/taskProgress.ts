@@ -2,17 +2,17 @@ import type { TaskDTO, TaskProgressDTO, TaskStatus } from "./types"
 
 export const TASK_LIVE_POLL_INTERVAL_MS = 2_000
 export const HISTORY_LIVE_POLL_INTERVAL_MS = 4_000
+const PERMANENT_BUSINESS_CODES = new Set([3002, 4010, 4030, 4040])
 
 export function isActiveTaskStatus(status: TaskStatus): boolean {
   return status === "pending" || status === "dispatched" || status === "running"
 }
 
+/** Drops a snapshot left over from an earlier attempt of the same task. */
 export function sanitizeTaskProgress(task: TaskDTO): TaskDTO {
-  if (!task.progress) return task
-  if (task.progress.attempt < task.attempt) {
-    return { ...task, progress: null }
-  }
-  return task
+  return task.progress && task.progress.attempt < task.attempt
+    ? { ...task, progress: null }
+    : task
 }
 
 /**
@@ -26,14 +26,9 @@ export function acceptTaskUpdate(
   incomingRaw: TaskDTO
 ): TaskDTO {
   const incoming = sanitizeTaskProgress(incomingRaw)
-  if (!previous || previous.uuid !== incoming.uuid) {
-    return incoming
-  }
-  if (incoming.attempt < previous.attempt) {
-    return previous
-  }
-  if (incoming.attempt > previous.attempt) {
-    return incoming
+  if (!previous || previous.uuid !== incoming.uuid) return incoming
+  if (incoming.attempt !== previous.attempt) {
+    return incoming.attempt > previous.attempt ? incoming : previous
   }
   if (
     !isActiveTaskStatus(previous.status) &&
@@ -41,24 +36,16 @@ export function acceptTaskUpdate(
   ) {
     return previous
   }
-  if (previous.status === incoming.status) {
-    const prevProgress = previous.progress ?? null
-    const nextProgress = incoming.progress ?? null
-    if (prevProgress && nextProgress) {
-      if (nextProgress.attempt < prevProgress.attempt) {
-        return previous
-      }
-      if (
-        nextProgress.attempt === prevProgress.attempt &&
-        nextProgress.sequence < prevProgress.sequence
-      ) {
-        return previous
-      }
-    } else if (previous.status === "running" && prevProgress && !nextProgress) {
-      return previous
-    }
+  if (previous.status !== incoming.status) return incoming
+  const prev = previous.progress
+  const next = incoming.progress
+  if (prev && next) {
+    const older =
+      next.attempt < prev.attempt ||
+      (next.attempt === prev.attempt && next.sequence < prev.sequence)
+    return older ? previous : incoming
   }
-  return incoming
+  return previous.status === "running" && prev && !next ? previous : incoming
 }
 
 /**
@@ -67,28 +54,19 @@ export function acceptTaskUpdate(
  */
 export function isPermanentPollError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false
-  if ("name" in error && error.name === "ApiAuthRedirectError") {
-    return true
-  }
-  if ("statusCode" in error && typeof error.statusCode === "number") {
-    const status = error.statusCode
-    return status >= 400 && status < 500 && status !== 408 && status !== 429
-  }
-  if (
-    "name" in error &&
-    error.name === "ApiBusinessError" &&
-    "code" in error &&
-    (typeof error.code === "number" || typeof error.code === "string")
-  ) {
-    const numericCode = Number(error.code)
+  const { name, statusCode, code } = error as Record<string, unknown>
+  if (name === "ApiAuthRedirectError") return true
+  if (typeof statusCode === "number") {
     return (
-      numericCode === 3002 ||
-      numericCode === 4010 ||
-      numericCode === 4030 ||
-      numericCode === 4040
+      statusCode >= 400 &&
+      statusCode < 500 &&
+      statusCode !== 408 &&
+      statusCode !== 429
     )
   }
-  return false
+  return (
+    name === "ApiBusinessError" && PERMANENT_BUSINESS_CODES.has(Number(code))
+  )
 }
 
 /**

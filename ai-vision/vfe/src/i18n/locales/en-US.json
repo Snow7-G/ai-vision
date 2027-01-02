@@ -1651,7 +1651,6 @@
           "pre_evaluating": "Pre-evaluating",
           "hydrating_traces": "Fetching traces",
           "evaluating": "Evaluating",
-          "finalizing": "Finalizing",
           "completed": "Completed",
           "failed": "Failed"
         },

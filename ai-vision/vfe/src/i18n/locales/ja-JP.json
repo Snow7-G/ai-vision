@@ -1630,7 +1630,6 @@
           "pre_evaluating": "事前評価中",
           "hydrating_traces": "トレース取得中",
           "evaluating": "評価実行中",
-          "finalizing": "完了処理中",
           "completed": "完了",
           "failed": "失敗"
         },

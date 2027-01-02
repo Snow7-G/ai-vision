@@ -1,3 +1,4 @@
+import type { ReactNode } from "react"
 import { AlertTriangle, Clock, RefreshCw } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
@@ -6,111 +7,64 @@ import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
 import {
-  formatProgressDurationMs,
-  formatThroughputRate,
+  formatProgressDurationMs as formatMs,
+  formatThroughputRate as formatRate,
   hasStageActivity,
   isProgressStale,
   progressPercent,
 } from "../taskProgress"
-import type { TaskDTO, TaskProgressDTO } from "../types"
+import type { DiagnoserEngine, TaskDTO, TaskProgressDTO } from "../types"
 
-interface TaskLiveProgressSectionProps {
-  task: TaskDTO
-  reconnecting?: boolean
-  onRetry?: () => void
+const WARNING_BOX =
+  "rounded-md border border-[var(--color-warning)]/40 bg-[var(--color-bg-warning)] px-2.5 py-2 text-xs text-[var(--color-warning)]"
+const CELL = "px-2 py-1.5 font-mono whitespace-nowrap"
+const WARNING_BADGE =
+  "border-[var(--color-warning)] text-[var(--color-warning)]"
+
+function useProgressT() {
+  const { t, i18n } = useTranslation()
+  const tp = (key: string, options?: Record<string, unknown>) =>
+    t(`diagnose.job.progress.${key}`, options ?? {})
+  return { t, tp, locale: i18n?.resolvedLanguage }
 }
 
 export function TaskLiveProgressSection({
   task,
   reconnecting = false,
   onRetry,
-}: TaskLiveProgressSectionProps) {
-  const { t, i18n } = useTranslation()
+}: {
+  task: TaskDTO
+  reconnecting?: boolean
+  onRetry?: () => void
+}) {
+  const { t, tp } = useProgressT()
   const progress = task.progress
   if (!progress) return null
-
   const stale = isProgressStale(task)
-  const isRunning = task.status === "running"
-  const samplePct = progressPercent(
-    progress.samples.completed,
-    progress.samples.total
-  )
-  const checkPct = progressPercent(
-    progress.checks.completed,
-    progress.checks.total
-  )
-  const bottleneck = progress.bottleneck
-
+  const title = tp(task.status === "running" ? "liveTitle" : "completedTitle")
   return (
     <section
-      aria-label={
-        isRunning
-          ? t("diagnose.job.progress.liveTitle")
-          : t("diagnose.job.progress.completedTitle")
-      }
+      aria-label={title}
       data-live-progress-attempt={progress.attempt}
       data-live-progress-sequence={progress.sequence}
       className="space-y-3 rounded-lg border border-[var(--color-border)] p-3 text-xs leading-relaxed"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <h3 className="text-sm font-medium">
-            {isRunning
-              ? t("diagnose.job.progress.liveTitle")
-              : t("diagnose.job.progress.completedTitle")}
-          </h3>
-          <Badge variant="outline" className="text-xs font-normal">
-            {t(`diagnose.job.progress.phases.${progress.phase}`)}
-          </Badge>
-          <Badge
-            variant="secondary"
-            className="font-mono text-xs font-normal tabular-nums"
-          >
-            {t("diagnose.job.progress.attemptBadge", {
-              attempt: progress.attempt,
-            })}
-          </Badge>
-          {stale ? (
-            <Badge
-              role="status"
-              data-progress-stale="true"
-              variant="outline"
-              className="gap-1 border-[var(--color-warning)] bg-[var(--color-bg-warning)] text-xs text-[var(--color-warning)]"
-            >
-              <AlertTriangle aria-hidden="true" className="size-3" />
-              {t("diagnose.job.progress.staleBadge")}
-            </Badge>
-          ) : null}
-        </div>
-        <span className="inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground tabular-nums">
-          <Clock aria-hidden="true" className="size-3" />
-          {t("diagnose.job.progress.lastUpdated", {
-            time: formatLocalTimestamp(
-              progress.updated_at,
-              i18n?.resolvedLanguage
-            ),
-          })}
-        </span>
-      </div>
-
-      {stale ? (
-        <p
-          role="status"
-          className="rounded-md border border-[var(--color-warning)]/40 bg-[var(--color-bg-warning)] px-2.5 py-2 text-xs text-[var(--color-warning)]"
-        >
-          {t("diagnose.job.progress.staleNotice", {
-            seconds: Math.round(progress.stale_after_sec),
-          })}
+      <ProgressHeader title={title} progress={progress} stale={stale} />
+      {stale && (
+        <p role="status" className={WARNING_BOX}>
+          {tp("staleNotice", { seconds: Math.round(progress.stale_after_sec) })}
         </p>
-      ) : null}
-
-      {reconnecting ? (
+      )}
+      {reconnecting && (
         <div
           role="status"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--color-warning)]/40 bg-[var(--color-bg-warning)] px-2.5 py-2 text-xs text-[var(--color-warning)]"
+          className={cn(
+            "flex flex-wrap items-center justify-between gap-2",
+            WARNING_BOX
+          )}
         >
-          <span>{t("diagnose.job.progress.reconnecting")}</span>
-          {onRetry ? (
+          <span>{tp("reconnecting")}</span>
+          {onRetry && (
             <Button
               type="button"
               variant="outline"
@@ -121,202 +75,174 @@ export function TaskLiveProgressSection({
               <RefreshCw aria-hidden="true" className="mr-1 size-3" />
               {t("common.retry")}
             </Button>
-          ) : null}
+          )}
         </div>
-      ) : null}
-
-      {bottleneck ? (
-        <div
-          data-progress-bottleneck={bottleneck.kind}
-          data-bottleneck-stage={bottleneck.stage}
-          data-bottleneck-evaluator={bottleneck.diagnoser_uuid ?? ""}
-          className="rounded-md border border-[var(--color-border)] bg-[var(--color-bg-subtle)] px-2.5 py-2"
-        >
-          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <span className="font-medium text-foreground">
-              {t("diagnose.job.progress.bottleneckTitle")}:
-            </span>
-            {bottleneck.kind === "evaluator" ? (
-              <>
-                <span className="font-medium text-foreground">
-                  {bottleneck.label}
-                </span>
-                {bottleneck.mode ? (
-                  <Badge variant="outline" className="text-[11px] font-normal">
-                    {t(`diagnose.job.progress.modes.${bottleneck.mode}`)}
-                  </Badge>
-                ) : null}
-                {bottleneck.model_name ? (
-                  <Badge
-                    variant="secondary"
-                    className="font-mono text-[11px] font-normal"
-                  >
-                    {bottleneck.model_name}
-                  </Badge>
-                ) : null}
-                <span className="text-muted-foreground tabular-nums">
-                  {t("diagnose.job.progress.bottleneckEvaluatorDetail", {
-                    duration: formatProgressDurationMs(bottleneck.elapsed_ms),
-                    share: bottleneck.share_pct,
-                  })}
-                </span>
-              </>
-            ) : (
-              <>
-                <span className="font-medium text-foreground">
-                  {t(`diagnose.job.progress.stages.${bottleneck.stage}`)}
-                </span>
-                <span className="text-muted-foreground tabular-nums">
-                  {t("diagnose.job.progress.bottleneckStageDetail", {
-                    duration: formatProgressDurationMs(bottleneck.elapsed_ms),
-                    share: bottleneck.share_pct,
-                  })}
-                </span>
-              </>
-            )}
-          </div>
-        </div>
-      ) : null}
-
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-        <ProgressMetricCard
-          title={t("diagnose.job.progress.samplesTitle")}
-          primary={
-            progress.samples.total === null
-              ? `${progress.samples.completed} / —`
-              : `${progress.samples.completed} / ${progress.samples.total}`
-          }
-          percent={samplePct}
-          detail={t("diagnose.job.progress.samplesDetail", {
-            inProgress: progress.samples.in_progress,
-            failed: progress.samples.failed,
-          })}
-        />
-        <ProgressMetricCard
-          title={t("diagnose.job.progress.checksTitle")}
-          primary={
-            progress.checks.total === null
-              ? `${progress.checks.completed} / —`
-              : `${progress.checks.completed} / ${progress.checks.total}`
-          }
-          percent={checkPct}
-          detail={t("diagnose.job.progress.checksDetail", {
-            evaluated: progress.checks.evaluated,
-            skipped: progress.checks.skipped,
-            failed: progress.checks.failed,
-            inProgress: progress.checks.in_progress,
-          })}
-        />
-        <div className="rounded-md border border-[var(--color-border)] p-2.5">
-          <div className="text-[11px] font-medium text-muted-foreground">
-            {t("diagnose.job.progress.timingTitle")}
-          </div>
-          <div className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-0.5 tabular-nums">
-            <span>
-              {t("diagnose.job.progress.wallTime", {
-                value: formatProgressDurationMs(
-                  progress.timing.wall_elapsed_ms
-                ),
-              })}
-            </span>
-            <span className="text-muted-foreground">·</span>
-            <span>
-              {t("diagnose.job.progress.cumulativeWork", {
-                value: formatProgressDurationMs(
-                  progress.timing.cumulative_work_ms
-                ),
-              })}
-            </span>
-          </div>
-          <p className="mt-1 text-[11px] text-muted-foreground tabular-nums">
-            {t("diagnose.job.progress.parallelismHint", {
-              ratio: progress.timing.parallelism_ratio.toFixed(2),
-            })}
-          </p>
-        </div>
-        <div className="rounded-md border border-[var(--color-border)] p-2.5">
-          <div className="text-[11px] font-medium text-muted-foreground">
-            {t("diagnose.job.progress.throughputTitle", {
-              seconds: Math.round(progress.throughput.window_sec),
-            })}
-          </div>
-          <div className="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-0.5 tabular-nums">
-            <span>
-              {t("diagnose.job.progress.samplesPerSec", {
-                rate: formatThroughputRate(progress.throughput.samples_per_sec),
-              })}
-            </span>
-            <span className="text-muted-foreground">·</span>
-            <span>
-              {t("diagnose.job.progress.checksPerSec", {
-                rate: formatThroughputRate(progress.throughput.checks_per_sec),
-              })}
-            </span>
-          </div>
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            {t("diagnose.job.progress.scoringIsolationNote")}
-          </p>
-        </div>
-      </div>
-
-      {bottleneck?.kind === "evaluator" ? (
-        <>
-          {progress.evaluators.length > 0 ? (
-            <EvaluatorTimingTable progress={progress} />
-          ) : null}
-          {hasStageActivity(progress) ? (
-            <StageTimingTable progress={progress} />
-          ) : null}
-        </>
-      ) : (
-        <>
-          {hasStageActivity(progress) ? (
-            <StageTimingTable progress={progress} />
-          ) : null}
-          {progress.evaluators.length > 0 ? (
-            <EvaluatorTimingTable progress={progress} />
-          ) : null}
-        </>
       )}
+      <BottleneckBanner progress={progress} />
+      <ProgressMetrics progress={progress} />
+      <TimingTables progress={progress} />
     </section>
   )
 }
 
-function ProgressMetricCard({
+function ProgressHeader({
+  title,
+  progress,
+  stale,
+}: {
+  title: string
+  progress: TaskProgressDTO
+  stale: boolean
+}) {
+  const { tp, locale } = useProgressT()
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <h3 className="text-sm font-medium">{title}</h3>
+      <Badge variant="outline" className="text-xs font-normal">
+        {tp(`phases.${progress.phase}`)}
+      </Badge>
+      <Badge variant="secondary" className="font-mono text-xs font-normal">
+        {tp("attemptBadge", { attempt: progress.attempt })}
+      </Badge>
+      {stale && (
+        <Badge
+          role="status"
+          data-progress-stale="true"
+          variant="outline"
+          className={cn("gap-1 bg-[var(--color-bg-warning)]", WARNING_BADGE)}
+        >
+          <AlertTriangle aria-hidden="true" className="size-3" />
+          {tp("staleBadge")}
+        </Badge>
+      )}
+      <span className="ml-auto inline-flex items-center gap-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+        <Clock aria-hidden="true" className="size-3" />
+        {tp("lastUpdated", {
+          time: new Date(progress.updated_at).toLocaleTimeString(locale),
+        })}
+      </span>
+    </div>
+  )
+}
+
+function BottleneckBanner({ progress }: { progress: TaskProgressDTO }) {
+  const { tp } = useProgressT()
+  const bottleneck = progress.bottleneck
+  if (!bottleneck) return null
+  const isEvaluator = bottleneck.kind === "evaluator"
+  return (
+    <div
+      data-progress-bottleneck={bottleneck.kind}
+      data-bottleneck-stage={bottleneck.stage}
+      data-bottleneck-evaluator={bottleneck.diagnoser_uuid ?? ""}
+      className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-[var(--color-border)] bg-[var(--color-bg-subtle)] px-2.5 py-2"
+    >
+      <span className="font-medium text-foreground">
+        {tp("bottleneckTitle")}:{" "}
+        {isEvaluator ? bottleneck.label : tp(`stages.${bottleneck.stage}`)}
+      </span>
+      {isEvaluator && (
+        <Tags tags={modelTags(tp, bottleneck.mode, bottleneck.model_name)} />
+      )}
+      <span className="text-muted-foreground tabular-nums">
+        {tp(
+          isEvaluator ? "bottleneckEvaluatorDetail" : "bottleneckStageDetail",
+          {
+            duration: formatMs(bottleneck.elapsed_ms),
+            share: bottleneck.share_pct,
+          }
+        )}
+      </span>
+    </div>
+  )
+}
+
+function ProgressMetrics({ progress }: { progress: TaskProgressDTO }) {
+  const { tp } = useProgressT()
+  const { samples, checks, timing, throughput } = progress
+  return (
+    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <MetricCard
+        title={tp("samplesTitle")}
+        primary={samples}
+        detail={tp("samplesDetail", {
+          inProgress: samples.in_progress,
+          failed: samples.failed,
+        })}
+      />
+      <MetricCard
+        title={tp("checksTitle")}
+        primary={checks}
+        detail={tp("checksDetail", {
+          ...checks,
+          inProgress: checks.in_progress,
+        })}
+      />
+      <MetricCard
+        title={tp("timingTitle")}
+        primary={[
+          tp("wallTime", { value: formatMs(timing.wall_elapsed_ms) }),
+          tp("cumulativeWork", { value: formatMs(timing.cumulative_work_ms) }),
+        ]}
+        detail={tp("parallelismHint", {
+          ratio: timing.parallelism_ratio.toFixed(2),
+        })}
+      />
+      <MetricCard
+        title={tp("throughputTitle", {
+          seconds: Math.round(throughput.window_sec),
+        })}
+        primary={[
+          tp("samplesPerSec", { rate: formatRate(throughput.samples_per_sec) }),
+          tp("checksPerSec", { rate: formatRate(throughput.checks_per_sec) }),
+        ]}
+        detail={tp("scoringIsolationNote")}
+      />
+    </div>
+  )
+}
+
+/** A count renders a progress bar; a pair of readings renders "left · right". */
+function MetricCard({
   title,
   primary,
-  percent,
   detail,
 }: {
   title: string
-  primary: string
-  percent: number | null
+  primary: { completed: number; total: number | null } | [string, string]
   detail: string
 }) {
+  const percent = Array.isArray(primary)
+    ? null
+    : progressPercent(primary.completed, primary.total)
   return (
     <div className="rounded-md border border-[var(--color-border)] p-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-medium text-muted-foreground">
-          {title}
-        </span>
-        {percent !== null ? (
-          <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-            {percent}%
-          </span>
-        ) : null}
+      <div className="flex justify-between gap-2 text-[11px] text-muted-foreground">
+        <span className="font-medium">{title}</span>
+        {percent !== null && <span className="font-mono">{percent}%</span>}
       </div>
-      <div className="mt-1 font-mono text-sm font-medium tabular-nums">
-        {primary}
-      </div>
-      <div
-        aria-hidden="true"
-        className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-muted"
-      >
-        <div
-          className="h-full rounded-full bg-primary transition-[width] duration-300"
-          style={{ width: `${percent ?? 0}%` }}
-        />
-      </div>
+      {Array.isArray(primary) ? (
+        <div className="mt-1 flex flex-wrap gap-x-3 tabular-nums">
+          <span>{primary[0]}</span>
+          <span className="text-muted-foreground">·</span>
+          <span>{primary[1]}</span>
+        </div>
+      ) : (
+        <>
+          <div className="mt-1 font-mono text-sm font-medium tabular-nums">
+            {`${primary.completed} / ${primary.total ?? "—"}`}
+          </div>
+          <div
+            aria-hidden="true"
+            className="mt-1.5 h-1.5 rounded-full bg-muted"
+          >
+            <div
+              className="h-full rounded-full bg-primary transition-[width] duration-300"
+              style={{ width: `${percent ?? 0}%` }}
+            />
+          </div>
+        </>
+      )}
       <p className="mt-1 text-[11px] text-muted-foreground tabular-nums">
         {detail}
       </p>
@@ -324,212 +250,141 @@ function ProgressMetricCard({
   )
 }
 
-function StageTimingTable({ progress }: { progress: TaskProgressDTO }) {
-  const { t } = useTranslation()
-  const bottleneckStage =
-    progress.bottleneck?.kind === "stage" ? progress.bottleneck.stage : null
-  return (
-    <div className="space-y-1.5">
-      <h4 className="text-xs font-medium text-foreground">
-        {t("diagnose.job.progress.stageBreakdownTitle")}
-      </h4>
-      <div className="overflow-x-auto rounded-md border border-[var(--color-border)]">
-        <table className="w-full border-collapse text-left text-xs">
-          <thead className="bg-[var(--color-bg-subtle)] text-muted-foreground">
-            <tr>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.stage")}
-              </th>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.wall")}
-              </th>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.cumulative")}
-              </th>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.count")}
-              </th>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.max")}
-              </th>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.share")}
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {progress.stages.map((stage) => {
-              const isSlowest = bottleneckStage === stage.stage
-              return (
-                <tr
-                  key={stage.stage}
-                  data-stage-row={stage.stage}
-                  data-slowest={isSlowest ? "true" : undefined}
-                  className={cn(
-                    "border-t border-[var(--color-border)] tabular-nums",
-                    isSlowest && "bg-[var(--color-bg-warning)]/40"
-                  )}
-                >
-                  <td className="px-2 py-1.5 whitespace-nowrap">
-                    <div className="flex items-center gap-1.5">
-                      <span>
-                        {t(`diagnose.job.progress.stages.${stage.stage}`)}
-                      </span>
-                      {stage.active ? (
-                        <Badge
-                          variant="outline"
-                          className="text-[10px] font-normal"
-                        >
-                          {t("diagnose.job.progress.activeBadge")}
-                        </Badge>
-                      ) : null}
-                      {isSlowest ? (
-                        <Badge
-                          variant="outline"
-                          className="border-[var(--color-warning)] text-[10px] font-normal text-[var(--color-warning)]"
-                        >
-                          {t("diagnose.job.progress.slowestBadge")}
-                        </Badge>
-                      ) : null}
-                    </div>
-                  </td>
-                  <td className="px-2 py-1.5 font-mono whitespace-nowrap">
-                    {formatProgressDurationMs(stage.wall_ms)}
-                  </td>
-                  <td className="px-2 py-1.5 font-mono whitespace-nowrap">
-                    {formatProgressDurationMs(stage.cumulative_ms)}
-                  </td>
-                  <td className="px-2 py-1.5 font-mono">{stage.count}</td>
-                  <td className="px-2 py-1.5 font-mono whitespace-nowrap">
-                    {formatProgressDurationMs(stage.max_ms)}
-                  </td>
-                  <td className="px-2 py-1.5 font-mono whitespace-nowrap">
-                    {stage.share_pct.toFixed(1)}%
-                  </td>
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  )
+type TimingRowData = {
+  id: string
+  label: string
+  slowest: boolean
+  tags: Tag[]
+  cells: ReactNode[]
+}
+type ProgressT = ReturnType<typeof useProgressT>["tp"]
+
+function stageRows(progress: TaskProgressDTO, tp: ProgressT) {
+  const { bottleneck } = progress
+  return progress.stages.map<TimingRowData>((stage) => ({
+    id: stage.stage,
+    label: tp(`stages.${stage.stage}`),
+    slowest: bottleneck?.kind === "stage" && bottleneck.stage === stage.stage,
+    tags: [stage.active && { text: tp("activeBadge") }],
+    cells: [
+      formatMs(stage.wall_ms),
+      formatMs(stage.cumulative_ms),
+      stage.count,
+      formatMs(stage.max_ms),
+      `${stage.share_pct.toFixed(1)}%`,
+    ],
+  }))
 }
 
-function EvaluatorTimingTable({ progress }: { progress: TaskProgressDTO }) {
-  const { t } = useTranslation()
+function evaluatorRows(progress: TaskProgressDTO, tp: ProgressT) {
+  const { bottleneck } = progress
   const slowestUuid =
-    progress.bottleneck?.kind === "evaluator"
-      ? progress.bottleneck.diagnoser_uuid
-      : null
-  const sortedEvaluators = [...progress.evaluators].sort(
-    (a, b) => b.cumulative_ms - a.cumulative_ms || b.max_ms - a.max_ms
-  )
+    bottleneck?.kind === "evaluator" ? bottleneck.diagnoser_uuid : null
+  return [...progress.evaluators]
+    .sort((a, b) => b.cumulative_ms - a.cumulative_ms || b.max_ms - a.max_ms)
+    .map<TimingRowData>((ev) => ({
+      id: ev.diagnoser_uuid,
+      label: ev.name,
+      slowest: slowestUuid === ev.diagnoser_uuid,
+      tags: [
+        ...modelTags(tp, ev.mode, ev.model_name),
+        ev.in_progress > 0 && {
+          text: tp("inProgressCount", { count: ev.in_progress }),
+        },
+      ],
+      cells: [
+        [
+          ev.completed,
+          ev.skipped > 0 && ` (${ev.skipped} ${tp("skippedShort")})`,
+          ev.failed > 0 && ` · ${ev.failed} ${tp("failedShort")}`,
+        ],
+        formatMs(ev.cumulative_ms),
+        formatMs(ev.avg_ms),
+        formatMs(ev.max_ms),
+        `${ev.share_pct.toFixed(1)}%`,
+      ],
+    }))
+}
+
+function TimingTables({ progress }: { progress: TaskProgressDTO }) {
+  const { tp } = useProgressT()
+  const tables = [
+    hasStageActivity(progress) && (
+      <TimingTable
+        key="stage"
+        kind="stage"
+        title={tp("stageBreakdownTitle")}
+        columns={["stage", "wall", "cumulative", "count", "max", "share"]}
+        rows={stageRows(progress, tp)}
+      />
+    ),
+    progress.evaluators.length > 0 && (
+      <TimingTable
+        key="evaluator"
+        kind="evaluator"
+        title={tp("evaluatorBreakdownTitle")}
+        columns={["evaluator", "checks", "cumulative", "avg", "max", "share"]}
+        rows={evaluatorRows(progress, tp)}
+      />
+    ),
+  ]
+  // Lead with the breakdown that contains the primary bottleneck.
+  return progress.bottleneck?.kind === "evaluator" ? tables.reverse() : tables
+}
+
+function TimingTable({
+  kind,
+  title,
+  columns,
+  rows,
+}: {
+  kind: "stage" | "evaluator"
+  title: string
+  columns: string[]
+  rows: TimingRowData[]
+}) {
+  const { tp } = useProgressT()
+  const slowestTag: Tag = { text: tp("slowestBadge"), tone: "warning" }
   return (
     <div className="space-y-1.5">
-      <h4 className="text-xs font-medium text-foreground">
-        {t("diagnose.job.progress.evaluatorBreakdownTitle")}
-      </h4>
+      <h4 className="text-xs font-medium text-foreground">{title}</h4>
       <div className="overflow-x-auto rounded-md border border-[var(--color-border)]">
         <table className="w-full border-collapse text-left text-xs">
           <thead className="bg-[var(--color-bg-subtle)] text-muted-foreground">
             <tr>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.evaluator")}
-              </th>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.checks")}
-              </th>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.cumulative")}
-              </th>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.avg")}
-              </th>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.max")}
-              </th>
-              <th className="px-2 py-1.5 font-normal">
-                {t("diagnose.job.progress.columns.share")}
-              </th>
+              {columns.map((column) => (
+                <th key={column} className="px-2 py-1.5 font-normal">
+                  {tp(`columns.${column}`)}
+                </th>
+              ))}
             </tr>
           </thead>
           <tbody>
-            {sortedEvaluators.map((evaluator) => {
-              const isSlowest = slowestUuid === evaluator.diagnoser_uuid
-              return (
-                <tr
-                  key={evaluator.diagnoser_uuid}
-                  data-evaluator-row={evaluator.diagnoser_uuid}
-                  data-slowest={isSlowest ? "true" : undefined}
-                  className={cn(
-                    "border-t border-[var(--color-border)] tabular-nums",
-                    isSlowest && "bg-[var(--color-bg-warning)]/40"
-                  )}
-                >
-                  <td className="px-2 py-1.5">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="font-medium text-foreground">
-                        {evaluator.name}
-                      </span>
-                      <Badge
-                        variant="outline"
-                        className="text-[10px] font-normal"
-                      >
-                        {t(`diagnose.job.progress.modes.${evaluator.mode}`)}
-                      </Badge>
-                      {evaluator.model_name ? (
-                        <Badge
-                          variant="secondary"
-                          className="font-mono text-[10px] font-normal"
-                        >
-                          {evaluator.model_name}
-                        </Badge>
-                      ) : null}
-                      {evaluator.in_progress > 0 ? (
-                        <Badge
-                          variant="outline"
-                          className="text-[10px] font-normal"
-                        >
-                          {t("diagnose.job.progress.inProgressCount", {
-                            count: evaluator.in_progress,
-                          })}
-                        </Badge>
-                      ) : null}
-                      {isSlowest ? (
-                        <Badge
-                          variant="outline"
-                          className="border-[var(--color-warning)] text-[10px] font-normal text-[var(--color-warning)]"
-                        >
-                          {t("diagnose.job.progress.slowestBadge")}
-                        </Badge>
-                      ) : null}
-                    </div>
+            {rows.map((row) => (
+              <tr
+                key={row.id}
+                {...{ [`data-${kind}-row`]: row.id }}
+                data-slowest={row.slowest ? "true" : undefined}
+                className={cn(
+                  "border-t border-[var(--color-border)] tabular-nums",
+                  row.slowest && "bg-[var(--color-bg-warning)]/40"
+                )}
+              >
+                <td className="px-2 py-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium text-foreground">
+                      {row.label}
+                    </span>
+                    <Tags tags={[...row.tags, row.slowest && slowestTag]} />
+                  </div>
+                </td>
+                {row.cells.map((cell, index) => (
+                  <td key={index} className={CELL}>
+                    {cell}
                   </td>
-                  <td className="px-2 py-1.5 font-mono whitespace-nowrap">
-                    {evaluator.completed}
-                    {evaluator.skipped > 0
-                      ? ` (${evaluator.skipped} ${t("diagnose.job.progress.skippedShort")})`
-                      : ""}
-                    {evaluator.failed > 0
-                      ? ` · ${evaluator.failed} ${t("diagnose.job.progress.failedShort")}`
-                      : ""}
-                  </td>
-                  <td className="px-2 py-1.5 font-mono whitespace-nowrap">
-                    {formatProgressDurationMs(evaluator.cumulative_ms)}
-                  </td>
-                  <td className="px-2 py-1.5 font-mono whitespace-nowrap">
-                    {formatProgressDurationMs(evaluator.avg_ms)}
-                  </td>
-                  <td className="px-2 py-1.5 font-mono whitespace-nowrap">
-                    {formatProgressDurationMs(evaluator.max_ms)}
-                  </td>
-                  <td className="px-2 py-1.5 font-mono whitespace-nowrap">
-                    {evaluator.share_pct.toFixed(1)}%
-                  </td>
-                </tr>
-              )
-            })}
+                ))}
+              </tr>
+            ))}
           </tbody>
         </table>
       </div>
@@ -537,12 +392,34 @@ function EvaluatorTimingTable({ progress }: { progress: TaskProgressDTO }) {
   )
 }
 
-function formatLocalTimestamp(iso: string, locale: string | undefined): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) return iso
-  return date.toLocaleString(locale, {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  })
+type Tag = { text: string; tone?: "model" | "warning" } | false | null
+
+function modelTags(
+  tp: ProgressT,
+  mode: DiagnoserEngine | null,
+  model: string | null
+): Tag[] {
+  return [
+    mode && { text: tp(`modes.${mode}`) },
+    !!model && { text: model, tone: "model" },
+  ]
+}
+
+function Tags({ tags }: { tags: Tag[] }) {
+  return tags.map(
+    (tag, index) =>
+      tag && (
+        <Badge
+          key={index}
+          variant={tag.tone === "model" ? "secondary" : "outline"}
+          className={cn(
+            "text-[10px] font-normal",
+            tag.tone === "model" && "font-mono",
+            tag.tone === "warning" && WARNING_BADGE
+          )}
+        >
+          {tag.text}
+        </Badge>
+      )
+  )
 }

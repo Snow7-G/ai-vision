@@ -3,11 +3,11 @@ import copy
 import hashlib
 import time
 from collections import defaultdict
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
-from typing import cast
+from typing import Literal, cast
 
 from pydantic import ValidationError
 
@@ -60,6 +60,7 @@ from agentlens.domain.sandbox import SandboxExecutionContext
 from agentlens.domain.specialist_privacy import protected_snapshot_copy
 from agentlens.domain.task_progress import (
     DEFAULT_PROGRESS_UPDATE_INTERVAL_SEC,
+    CheckOutcome,
     TaskProgressTracker,
 )
 from agentlens.domain.task_stats import (
@@ -153,6 +154,29 @@ def _timed_execute_with_applicability(
         return value, None, (time.perf_counter() - started) * 1000.0
     except Exception as exc:  # noqa: BLE001
         return None, exc, (time.perf_counter() - started) * 1000.0
+
+
+def _check_outcome(result: DiagnosisResult) -> CheckOutcome:
+    return "failed" if result.execution.status.value == "failed" else "evaluated"
+
+
+def _public_model_name(diagnoser, runtime_spec: dict, snapshot: dict | None) -> str | None:
+    """Public LLM model id shown in live progress; never connection credentials."""
+    if diagnoser.mode != DiagnoserMode.LLM:
+        return None
+    model_cfg = runtime_spec.get("model")
+    name = model_cfg.get("model_id") if isinstance(model_cfg, dict) else None
+    if not (isinstance(name, str) and name.strip()) and isinstance(snapshot, dict):
+        frozen = next(
+            (
+                entry.get("model_connection")
+                for entry in snapshot.get("diagnosers", [])
+                if entry.get("uuid") == diagnoser.uuid
+            ),
+            None,
+        )
+        name = frozen.get("model_name") if isinstance(frozen, dict) else None
+    return (name.strip() or None) if isinstance(name, str) else None
 
 
 def _job_space_uuid(job: object) -> str:
@@ -482,7 +506,6 @@ class Runner:
         self._executor_cache: dict[str, Executor] = {}
         self._active_acc: _RunAcc | None = None
         self._active_progress: TaskProgressTracker | None = None
-        self._progress_fenced_out: bool = False
         self._execution_snapshot: dict | None = None
         self._native_sources: dict[str, NativeTraceSource] = {}
 
@@ -522,45 +545,45 @@ class Runner:
             else:
                 raise
 
+    def _progress_tracker(self) -> TaskProgressTracker:
+        """The attempt's tracker, or a detached one that accumulates but never publishes."""
+        return self._active_progress or TaskProgressTracker(attempt=1)
+
+    def _final_progress(self, status: Literal["completed", "failed"]) -> dict | None:
+        return self._active_progress.finish(status=status) if self._active_progress else None
+
     def _publish_progress(self, task_uuid: str, *, force: bool = False) -> None:
         tracker = self._active_progress
-        if tracker is None or self._progress_fenced_out:
-            return
-        snapshot = tracker.snapshot_if_due(force=force)
-        if snapshot is None:
+        snapshot = tracker.snapshot_if_due(force=force) if tracker is not None else None
+        if tracker is None or snapshot is None:
             return
         try:
-            if self._session_factory is not None:
-                with self._session_factory() as progress_session:
-                    updated = TaskTable(progress_session).update_progress(
-                        task_uuid,
-                        self.self_uuid,
-                        tracker.attempt,
-                        snapshot,
-                    )
-            elif hasattr(self.tasks, "update_progress"):
+            # A separate session keeps progress commits out of the runner's own transaction.
+            if self._session_factory is None:
                 updated = self.tasks.update_progress(
-                    task_uuid,
-                    self.self_uuid,
-                    tracker.attempt,
-                    snapshot,
+                    task_uuid, self.self_uuid, tracker.attempt, snapshot
                 )
             else:
-                return
-            if not updated:
-                self._progress_fenced_out = True
-                self._log.info(
-                    "runner.progress_fence_rejected",
-                    task_uuid=task_uuid,
-                    attempt=tracker.attempt,
-                    sequence=tracker.sequence,
-                )
+                with self._session_factory() as session:
+                    updated = TaskTable(session).update_progress(
+                        task_uuid, self.self_uuid, tracker.attempt, snapshot
+                    )
         except Exception as exc:  # noqa: BLE001
             self._log.warning(
                 "runner.progress_persist_failed",
                 task_uuid=task_uuid,
                 attempt=tracker.attempt,
                 error=str(exc),
+            )
+            return
+        if not updated:
+            # Same fence as the terminal CAS: this attempt can never publish again.
+            self._active_progress = None
+            self._log.info(
+                "runner.progress_fence_rejected",
+                task_uuid=task_uuid,
+                attempt=tracker.attempt,
+                sequence=tracker.sequence,
             )
 
     def _run_admitted(self, task_uuid: str) -> None:
@@ -576,10 +599,9 @@ class Runner:
                 self._log.warning("runner.task_disappeared", task_uuid=task_uuid)
                 return
             self._active_progress = TaskProgressTracker(
-                attempt=max(1, int(getattr(task, "attempt", 1) or 1)),
+                attempt=max(1, task.attempt),
                 min_persist_interval_sec=self._progress_update_interval_sec,
             )
-            self._progress_fenced_out = False
             self._publish_progress(task.uuid, force=True)
             if getattr(task, "execution_snapshot", None) is not None:
                 if task.execution_snapshot.get("source_data_deleted"):
@@ -627,18 +649,13 @@ class Runner:
             acc = self._active_acc or _RunAcc(execution_snapshot=self._execution_snapshot)
             acc.mark_source_incomplete()
             if task is not None:
-                final_progress = (
-                    self._active_progress.finish(status="failed")
-                    if self._active_progress is not None
-                    else None
-                )
                 marked = self.tasks.mark_failed(
                     task_uuid,
                     worker=self.self_uuid,
                     attempt=task.attempt,
                     msg_append=f"err={type(e).__name__}: {e}",
                     stats=acc.stats,
-                    progress=final_progress,
+                    progress=self._final_progress("failed"),
                 )
                 if marked:
                     self._write_terminal_stats(
@@ -659,7 +676,6 @@ class Runner:
         finally:
             self._active_acc = None
             self._active_progress = None
-            self._progress_fenced_out = False
             self._execution_snapshot = None
             self._native_sources = {}
             self._close_executors()
@@ -901,28 +917,12 @@ class Runner:
                 PreEvaluateSpanFields(name=name, fields=tuple(fields))
                 for name, fields in fields_by_name.items()
             )
-            model_name = None
-            if d.mode == DiagnoserMode.LLM:
-                model_cfg = runtime_spec.get("model")
-                if isinstance(model_cfg, dict) and isinstance(model_cfg.get("model_id"), str):
-                    model_name = model_cfg["model_id"].strip() or None
-                if model_name is None and isinstance(self._execution_snapshot, dict):
-                    frozen = next(
-                        (
-                            entry.get("model_connection")
-                            for entry in self._execution_snapshot.get("diagnosers", [])
-                            if entry.get("uuid") == d.uuid
-                        ),
-                        None,
-                    )
-                    if isinstance(frozen, dict) and isinstance(frozen.get("model_name"), str):
-                        model_name = frozen["model_name"].strip() or None
             prepared.append(
                 {
                     "diagnoser": d,
                     "executor": executor,
                     "pre_evaluate_span_fields": span_fields,
-                    "model_name": model_name,
+                    "model_name": _public_model_name(d, runtime_spec, self._execution_snapshot),
                 }
             )
         return prepared
@@ -1044,21 +1044,20 @@ class Runner:
         )
 
         prepared = self._prepare_executors(diagnosers, task=task)
-        progress = self._active_progress
-        if progress is not None:
-            progress.register_evaluators(
-                [
-                    {
-                        "diagnoser_uuid": item["diagnoser"].uuid,
-                        "name": item["diagnoser"].name,
-                        "mode": item["diagnoser"].mode.value,
-                        "model_name": item.get("model_name"),
-                    }
-                    for item in prepared
-                ]
-            )
-            progress.set_phase("selecting_traces")
-            self._publish_progress(task.uuid)
+        progress = self._progress_tracker()
+        progress.register_evaluators(
+            [
+                {
+                    "diagnoser_uuid": item["diagnoser"].uuid,
+                    "name": item["diagnoser"].name,
+                    "mode": item["diagnoser"].mode.value,
+                    "model_name": item.get("model_name"),
+                }
+                for item in prepared
+            ]
+        )
+        progress.set_phase("selecting_traces")
+        self._publish_progress(task.uuid)
         selector_config = dataset.spec.get("selector")
         selector = None
         if selector_config is not None:
@@ -1078,7 +1077,7 @@ class Runner:
         }
         selector_fields = set(selector.required_fields()) if selector is not None else set()
         phase1_started = time.perf_counter()
-        phase1_stage_t0 = progress.start_stage("trace_retrieval") if progress is not None else None
+        phase1_stage_t0 = progress.start_stage("trace_retrieval")
         explicit_rows = None
         stamps = {}
         if explicit is not None:
@@ -1171,10 +1170,9 @@ class Runner:
             selector_metadata = selection.target_metadata
             acc.set_selector(selection.stats)
         acc.record_source("total", len(keys))
-        if progress is not None and phase1_stage_t0 is not None:
-            progress.finish_stage("trace_retrieval", phase1_stage_t0, count=1)
-            progress.set_sample_total(len(keys))
-            self._publish_progress(task.uuid, force=True)
+        progress.finish_stage("trace_retrieval", phase1_stage_t0, count=1)
+        progress.set_sample_total(len(keys))
+        self._publish_progress(task.uuid, force=True)
         self._log.info(
             "runner.phase1_done",
             task_uuid=task.uuid,
@@ -1207,14 +1205,9 @@ class Runner:
                 row for key in batch for row in phase1_rows_by_target.get(str(key), [])
             ]
             pre_evaluate_started = time.perf_counter()
-            if progress is not None:
-                progress.set_phase("pre_evaluating")
-                pre_eval_stage_t0 = progress.start_stage("pre_evaluation")
-            else:
-                pre_eval_stage_t0 = None
-            plans = self._pre_evaluate_batch(task, prepared, batch, pre_evaluate_rows)
-            if progress is not None and pre_eval_stage_t0 is not None:
-                progress.finish_stage("pre_evaluation", pre_eval_stage_t0, count=len(batch))
+            progress.set_phase("pre_evaluating")
+            with progress.stage("pre_evaluation", count=len(batch)):
+                plans = self._pre_evaluate_batch(task, prepared, batch, pre_evaluate_rows)
             pre_evaluate_elapsed_ms = round((time.perf_counter() - pre_evaluate_started) * 1000)
 
             evaluate_target_ids = [
@@ -1223,13 +1216,12 @@ class Runner:
             stats_only_batch = not evaluate_target_ids
             hydrate_started = time.perf_counter()
             spans = []
-            if evaluate_target_ids and progress is not None:
+            hydrate_stage_t0 = None
+            if evaluate_target_ids:
                 progress.set_phase("hydrating_traces")
                 progress.set_samples_in_progress(len(evaluate_target_ids))
                 hydrate_stage_t0 = progress.start_stage("trace_retrieval")
                 self._publish_progress(task.uuid)
-            else:
-                hydrate_stage_t0 = None
             for hydrate_idx in range(0, len(evaluate_target_ids), batch_size):
                 hydrate_ids = evaluate_target_ids[hydrate_idx : hydrate_idx + batch_size]
                 spans.extend(
@@ -1239,13 +1231,12 @@ class Runner:
                         trace_scope_spec, hydrate_ids, start, end
                     )
                 )
-                if progress is not None:
-                    self._publish_progress(task.uuid)
-            if progress is not None and hydrate_stage_t0 is not None:
+                self._publish_progress(task.uuid)
+            if hydrate_stage_t0 is not None:
                 progress.finish_stage(
                     "trace_retrieval",
                     hydrate_stage_t0,
-                    count=max(1, (len(evaluate_target_ids) + batch_size - 1) // batch_size),
+                    count=(len(evaluate_target_ids) + batch_size - 1) // batch_size,
                 )
             hydrate_elapsed_ms = round((time.perf_counter() - hydrate_started) * 1000)
 
@@ -1332,14 +1323,13 @@ class Runner:
                 stats_only_batch=stats_only_batch,
             )
 
-        final_progress = progress.finish(status="completed") if progress is not None else None
         if not self.tasks.mark_succeeded(
             task.uuid,
             worker=self.self_uuid,
             attempt=task.attempt,
             msg_append=f"saved_records={saved_records}",
             stats=acc.stats,
-            progress=final_progress,
+            progress=self._final_progress("completed"),
         ):
             self._log.info(
                 "runner.stale_attempt_discard",
@@ -1375,9 +1365,8 @@ class Runner:
         saved_records = 0
         save_badcase_only = job_saves_badcase_only(getattr(job, "spec", None))
         prepared = prepared or self._prepare_executors(diagnosers)
-        progress = self._active_progress
-        if progress is not None:
-            progress.set_phase("evaluating")
+        progress = self._progress_tracker()
+        progress.set_phase("evaluating")
         for value in eval_items:
             target = _coerce_evaluation_target(value)
             trace = target.trace
@@ -1394,15 +1383,10 @@ class Runner:
             )
             pre_evaluate_results = dict(target.pre_evaluate_results)
             full_trace_skips: dict[str, ApplicabilitySkipped] = {}
-            if progress is not None:
-                progress.set_samples_in_progress(1)
+            progress.set_samples_in_progress(1)
             if active and not source_missing:
-                proj_stage_t0 = (
-                    progress.start_stage("trace_projection") if progress is not None else None
-                )
-                trace = project_trace(trace)
-                if progress is not None and proj_stage_t0 is not None:
-                    progress.finish_stage("trace_projection", proj_stage_t0, count=1)
+                with progress.stage("trace_projection"):
+                    trace = project_trace(trace)
                 target.trace = trace
                 if trace.projection is None:
                     if record_source_projection:
@@ -1416,17 +1400,9 @@ class Runner:
                     )
 
             results_by_diagnoser: dict[str, DiagnosisResult] = dict(pre_evaluate_results)
-            tracked_check_ids: set[str] = set()
-            pool_futures: dict[
-                Future[
-                    tuple[DiagnosisResult | ApplicabilitySkipped | None, Exception | None, float]
-                ],
-                tuple[dict, int | None],
-            ] = {}
-            eval_stage_t0: float | None = None
+            pooled: list[dict] = []
             for item in active:
                 d = item["diagnoser"]
-                executor = item["executor"]
                 is_custom_rule = is_python_rule(d.type, d.mode, d.spec)
                 if (
                     acc.is_circuit_open(d.uuid, _rule_circuit_breaker_threshold())
@@ -1437,83 +1413,24 @@ class Runner:
                         "自定义规则连续失败，熔断器已打开",
                     )
                     results_by_diagnoser[d.uuid] = _failed_result(d, cb_reason)
-                    if progress is not None:
-                        progress.record_immediate_check(d.uuid, outcome="failed")
-                        tracked_check_ids.add(d.uuid)
                     self._log.info(
                         "runner.circuit_breaker_skip", task_uuid=task.uuid, diagnoser=d.name
                     )
                     continue
                 if source_missing:
                     results_by_diagnoser[d.uuid] = _failed_result(d, source_missing_reason)
-                    if progress is not None:
-                        progress.record_immediate_check(d.uuid, outcome="failed")
-                        tracked_check_ids.add(d.uuid)
                     continue
-                if eval_stage_t0 is None and progress is not None:
-                    eval_stage_t0 = progress.start_stage("evaluator_execution")
-                token = progress.start_evaluator_check(d.uuid) if progress is not None else None
-                future = _DIAGNOSIS_POOL.submit(_timed_execute_with_applicability, executor, trace)
-                pool_futures[future] = (item, token)
-
-            if pool_futures:
-                batch_eval_cumulative_ms = 0.0
-                for future in as_completed(pool_futures):
-                    item, token = pool_futures[future]
-                    d = item["diagnoser"]
-                    exec_val, exec_err, duration_ms = future.result()
-                    if exec_err is not None:
-                        self._log.exception(
-                            "runner.executor_failed",
-                            task_uuid=task.uuid,
-                            diagnoser_name=d.name,
-                            error=str(exec_err),
-                        )
-                        result = _failed_result(d, exec_err)
-                        results_by_diagnoser[d.uuid] = result
-                        outcome = "failed"
-                    elif isinstance(exec_val, ApplicabilitySkipped):
-                        full_trace_skips[d.uuid] = exec_val
-                        outcome = "skipped"
-                    else:
-                        try:
-                            result = _validate_result(exec_val, d)
-                        except Exception as exc:
-                            self._log.exception(
-                                "runner.executor_failed",
-                                task_uuid=task.uuid,
-                                diagnoser_name=d.name,
-                                error=str(exc),
-                            )
-                            result = _failed_result(d, exc)
-                        results_by_diagnoser[d.uuid] = result
-                        outcome = (
-                            "failed" if result.execution.status.value == "failed" else "evaluated"
-                        )
-                    if progress is not None and token is not None:
-                        batch_eval_cumulative_ms += progress.finish_evaluator_check(
-                            d.uuid,
-                            token,
-                            duration_ms=duration_ms,
-                            outcome=outcome,
-                        )
-                        tracked_check_ids.add(d.uuid)
-                        self._publish_progress(task.uuid)
-                if progress is not None and eval_stage_t0 is not None:
-                    progress.finish_stage(
-                        "evaluator_execution",
-                        eval_stage_t0,
-                        count=len(pool_futures),
-                        cumulative_ms=batch_eval_cumulative_ms,
-                    )
+                pooled.append(item)
+            checked = self._run_pooled_checks(
+                task, progress, pooled, trace, results_by_diagnoser, full_trace_skips
+            )
 
             for item in prepared:
                 d = item["diagnoser"]
                 skip = full_trace_skips.get(d.uuid)
                 if skip is not None or d.uuid in target.skipped_diagnosers:
-                    if progress is not None and d.uuid not in tracked_check_ids:
+                    if d.uuid not in checked:
                         progress.record_immediate_check(d.uuid, outcome="skipped")
-                        tracked_check_ids.add(d.uuid)
                     code = acc.record_skip(
                         d.uuid,
                         _metric_names(d.spec or {}),
@@ -1541,14 +1458,8 @@ class Runner:
                             "诊断器未产生最终结果",
                         ),
                     )
-                if progress is not None and d.uuid not in tracked_check_ids:
-                    progress.record_immediate_check(
-                        d.uuid,
-                        outcome=(
-                            "failed" if result.execution.status.value == "failed" else "evaluated"
-                        ),
-                    )
-                    tracked_check_ids.add(d.uuid)
+                if d.uuid not in checked:
+                    progress.record_immediate_check(d.uuid, outcome=_check_outcome(result))
                 verdict = derive_verdict(result.metrics)
                 summary = derive_summary(result)
                 execution = result.execution
@@ -1647,12 +1558,8 @@ class Runner:
                     space_uuid=_job_space_uuid(job),
                     source=trace.native_source,
                 )
-                write_stage_t0 = (
-                    progress.start_stage("record_persistence") if progress is not None else None
-                )
-                self.records.write_record(record, attempt=task.attempt)
-                if progress is not None and write_stage_t0 is not None:
-                    progress.finish_stage("record_persistence", write_stage_t0, count=1)
+                with progress.stage("record_persistence"):
+                    self.records.write_record(record, attempt=task.attempt)
                 saved_records += 1
                 self._log.debug(
                     "runner.record_written",
@@ -1661,8 +1568,55 @@ class Runner:
                     target_id=record.target_id,
                     verdict=record.verdict.value,
                 )
-            if progress is not None:
-                sample_failed = bool(source_missing or (active and trace.projection is None))
-                progress.record_sample_completed(failed=sample_failed)
-                self._publish_progress(task.uuid)
+            sample_failed = bool(source_missing or (active and trace.projection is None))
+            progress.record_sample_completed(failed=sample_failed)
+            self._publish_progress(task.uuid)
         return saved_records
+
+    def _run_pooled_checks(
+        self, task, progress: TaskProgressTracker, items, trace, results, skips
+    ) -> set[str]:
+        """Run checks on the pool and record each one's live timing as it finishes."""
+        if not items:
+            return set()
+        stage_t0 = progress.start_stage("evaluator_execution")
+        futures = {}
+        for item in items:
+            token = progress.start_evaluator_check(item["diagnoser"].uuid)
+            future = _DIAGNOSIS_POOL.submit(
+                _timed_execute_with_applicability, item["executor"], trace
+            )
+            futures[future] = (item["diagnoser"], token)
+        work_ms = 0.0
+        for future in as_completed(futures):
+            d, token = futures[future]
+            value, error, duration_ms = future.result()
+            outcome = self._apply_check_result(task, d, value, error, results, skips)
+            work_ms += progress.finish_evaluator_check(
+                d.uuid, token, duration_ms=duration_ms, outcome=outcome
+            )
+            self._publish_progress(task.uuid)
+        progress.finish_stage(
+            "evaluator_execution", stage_t0, count=len(futures), cumulative_ms=work_ms
+        )
+        return {d.uuid for d, _ in futures.values()}
+
+    def _apply_check_result(self, task, d, value, error, results, skips) -> CheckOutcome:
+        if error is None and isinstance(value, ApplicabilitySkipped):
+            skips[d.uuid] = value
+            return "skipped"
+        if error is None:
+            try:
+                results[d.uuid] = _validate_result(value, d)
+                return _check_outcome(results[d.uuid])
+            except Exception as exc:  # noqa: BLE001
+                error = exc
+        self._log.exception(
+            "runner.executor_failed",
+            task_uuid=task.uuid,
+            diagnoser_name=d.name,
+            error=str(error),
+            exc_info=error,
+        )
+        results[d.uuid] = _failed_result(d, error)
+        return "failed"

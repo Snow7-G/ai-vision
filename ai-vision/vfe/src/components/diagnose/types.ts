@@ -127,16 +127,6 @@ export interface JobDTO {
   modifier: string | null
 }
 
-export type TaskProgressPhase =
-  | "initializing"
-  | "selecting_traces"
-  | "pre_evaluating"
-  | "hydrating_traces"
-  | "evaluating"
-  | "finalizing"
-  | "completed"
-  | "failed"
-
 export type TaskStageName =
   | "trace_retrieval"
   | "pre_evaluation"
@@ -144,87 +134,80 @@ export type TaskStageName =
   | "evaluator_execution"
   | "record_persistence"
 
-export interface TaskSampleProgressDTO {
-  total: number | null
-  completed: number
-  in_progress: number
-  failed: number
-}
-
-export interface TaskCheckProgressDTO {
-  total: number | null
-  completed: number
-  evaluated: number
-  skipped: number
-  failed: number
-  in_progress: number
-}
-
-export interface TaskTimingProgressDTO {
-  wall_elapsed_ms: number
-  cumulative_work_ms: number
-  parallelism_ratio: number
-}
-
-export interface TaskThroughputProgressDTO {
-  window_sec: number
-  samples_per_sec: number
-  checks_per_sec: number
-}
-
-export interface TaskStageTimingDTO {
-  stage: TaskStageName
-  wall_ms: number
-  cumulative_ms: number
-  count: number
-  avg_ms: number
-  max_ms: number
-  share_pct: number
-  active: boolean
-}
-
-export interface TaskEvaluatorTimingDTO {
-  diagnoser_uuid: string
-  name: string
-  mode: DiagnoserEngine
-  model_name: string | null
-  completed: number
-  skipped: number
-  failed: number
-  in_progress: number
-  cumulative_ms: number
-  avg_ms: number
-  max_ms: number
-  share_pct: number
-}
-
-export interface TaskBottleneckDTO {
-  kind: "stage" | "evaluator"
-  stage: TaskStageName
-  diagnoser_uuid: string | null
-  label: string
-  mode: DiagnoserEngine | null
-  model_name: string | null
-  elapsed_ms: number
-  share_pct: number
-  stage_share_pct: number
-}
-
 export interface TaskProgressDTO {
   attempt: number
   sequence: number
-  phase: TaskProgressPhase
+  phase:
+    | "initializing"
+    | "selecting_traces"
+    | "pre_evaluating"
+    | "hydrating_traces"
+    | "evaluating"
+    | "completed"
+    | "failed"
   started_at: string
   updated_at: string
   stale: boolean
   stale_after_sec: number
-  samples: TaskSampleProgressDTO
-  checks: TaskCheckProgressDTO
-  timing: TaskTimingProgressDTO
-  throughput: TaskThroughputProgressDTO
-  stages: TaskStageTimingDTO[]
-  evaluators: TaskEvaluatorTimingDTO[]
-  bottleneck: TaskBottleneckDTO | null
+  samples: {
+    total: number | null
+    completed: number
+    in_progress: number
+    failed: number
+  }
+  checks: {
+    total: number | null
+    completed: number
+    evaluated: number
+    skipped: number
+    failed: number
+    in_progress: number
+  }
+  timing: {
+    wall_elapsed_ms: number
+    cumulative_work_ms: number
+    parallelism_ratio: number
+  }
+  throughput: {
+    window_sec: number
+    samples_per_sec: number
+    checks_per_sec: number
+  }
+  stages: {
+    stage: TaskStageName
+    wall_ms: number
+    cumulative_ms: number
+    count: number
+    avg_ms: number
+    max_ms: number
+    share_pct: number
+    active: boolean
+  }[]
+  evaluators: {
+    diagnoser_uuid: string
+    name: string
+    mode: DiagnoserEngine
+    model_name: string | null
+    completed: number
+    skipped: number
+    failed: number
+    in_progress: number
+    cumulative_ms: number
+    avg_ms: number
+    max_ms: number
+    share_pct: number
+  }[]
+  bottleneck: {
+    kind: "stage" | "evaluator"
+    stage: TaskStageName
+    diagnoser_uuid: string | null
+    label: string
+    mode: DiagnoserEngine | null
+    model_name: string | null
+    elapsed_ms: number
+    share_pct: number
+    stage_share_pct: number
+  } | null
 }
 
 export interface TaskDTO {

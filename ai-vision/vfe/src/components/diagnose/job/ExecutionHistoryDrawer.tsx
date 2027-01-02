@@ -337,25 +337,10 @@ export function ExecutionHistoryDrawer({
                           <td className="px-3 py-2 whitespace-nowrap">
                             <TaskStatusText
                               status={task.status}
-                              message={
-                                tasksQuery.isPlaceholderData ||
-                                isRevalidatingCachedPage
-                                  ? undefined
-                                  : task.msg
-                              }
-                              stats={
-                                tasksQuery.isPlaceholderData ||
-                                isRevalidatingCachedPage
-                                  ? undefined
-                                  : task.stats
-                              }
+                              message={task.msg}
+                              stats={task.stats}
                               progress={task.progress}
-                              metadata={
-                                tasksQuery.isPlaceholderData ||
-                                isRevalidatingCachedPage
-                                  ? undefined
-                                  : task.definitionMetadata
-                              }
+                              metadata={task.definitionMetadata}
                               sourceDataDeleted={task.sourceDataDeleted}
                             />
                           </td>
@@ -451,20 +436,16 @@ export function TaskStatusText({
     },
   }[status]
 
-  const stale = isProgressStale({ status, progress })
-  const inlineProgress =
-    status === "running" && progress ? (
-      <span className="ml-2 font-mono text-xs text-muted-foreground tabular-nums">
-        {progress.samples.total === null
-          ? `${progress.samples.completed}/—`
-          : `${progress.samples.completed}/${progress.samples.total}`}
-        {stale ? (
-          <span className="ml-1.5 font-sans text-[var(--color-warning)]">
-            · {t("diagnose.job.progress.staleBadge")}
-          </span>
-        ) : null}
-      </span>
-    ) : null
+  const inlineProgress = status === "running" && progress && (
+    <span className="ml-2 font-mono text-xs text-muted-foreground tabular-nums">
+      {`${progress.samples.completed}/${progress.samples.total ?? "—"}`}
+      {isProgressStale({ status, progress }) && (
+        <span className="ml-1.5 font-sans text-[var(--color-warning)]">
+          · {t("diagnose.job.progress.staleBadge")}
+        </span>
+      )}
+    </span>
+  )
 
   const content = (
     <span className="inline-flex items-center">

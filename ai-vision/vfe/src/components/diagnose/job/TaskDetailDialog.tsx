@@ -76,15 +76,8 @@ export function TaskDetailDialog({
   const taskReadId = useId()
   const open = !!taskUuid
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false)
-  const [acceptedTask, setAcceptedTask] = useState<TaskDTO | undefined>(
-    undefined
-  )
+  const [acceptedTask, setAcceptedTask] = useState<TaskDTO>()
   const acceptedTaskRef = useRef<TaskDTO | undefined>(undefined)
-  const lastSeenRef = useRef<{
-    uuid: string
-    status: TaskDTO["status"]
-  } | null>(null)
-
   const currentAcceptedTask =
     acceptedTask && acceptedTask.uuid === taskUuid ? acceptedTask : undefined
 
@@ -105,32 +98,18 @@ export function TaskDetailDialog({
       ),
   })
 
-  useEffect(() => {
-    if (!taskUuid) {
-      acceptedTaskRef.current = undefined
-      lastSeenRef.current = null
-      return
-    }
-    if (acceptedTaskRef.current?.uuid !== taskUuid) {
-      acceptedTaskRef.current = undefined
-    }
-    if (lastSeenRef.current?.uuid !== taskUuid) {
-      lastSeenRef.current = null
-    }
-  }, [taskUuid])
-
+  // Poll responses pass the monotonic guard; a run that just finished refreshes history.
   useEffect(() => {
     const incoming = taskQuery.data
+    const previous = acceptedTaskRef.current
+    if (!taskUuid) acceptedTaskRef.current = undefined
     if (!incoming || incoming.uuid !== taskUuid) return
-    const next = acceptTaskUpdate(acceptedTaskRef.current, incoming)
-    const prevSeen = lastSeenRef.current
+    const next = acceptTaskUpdate(previous, incoming)
     acceptedTaskRef.current = next
-    lastSeenRef.current = { uuid: next.uuid, status: next.status }
     setAcceptedTask(next)
     if (
-      prevSeen &&
-      prevSeen.uuid === next.uuid &&
-      isActiveTaskStatus(prevSeen.status) &&
+      previous?.uuid === next.uuid &&
+      isActiveTaskStatus(previous.status) &&
       !isActiveTaskStatus(next.status)
     ) {
       queryClient.invalidateQueries({ queryKey: ["diagnose-tasks"] })
@@ -165,11 +144,9 @@ export function TaskDetailDialog({
   const task = isPermanentError
     ? undefined
     : (currentAcceptedTask ?? (taskQuery.isError ? undefined : taskQuery.data))
+  // Transient poll errors keep the last accepted snapshot on screen.
   const isReconnecting =
-    !!task &&
-    isActiveTaskStatus(task.status) &&
-    taskQuery.isError &&
-    !isPermanentError
+    !!task && isActiveTaskStatus(task.status) && taskQuery.isError
   const isInitialLoading = taskQuery.isLoading && !task
   const scope =
     currentSpace?.id === spaceId &&
